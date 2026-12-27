@@ -1,0 +1,20 @@
+# ambientes e modelos (o Rygen baixa sozinho)
+.venv/
+.venv_timbre/
+.ia_revisora/
+__pycache__/
+*.pyc
+
+# videos, vozes e dados pessoais: nunca subir
+projetos/
+*.mp4
+*.mov
+*.wav
+*.srt
+
+# arquivos locais
+backup_*/
+_to_delete/
+*.log
+*.zip
+*.json
