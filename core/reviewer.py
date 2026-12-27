@@ -188,6 +188,12 @@ def translate_and_review(edits: list[dict], source: str, target: str, progress, 
             "continue on the next line. Keep each line about as short as the original so it fits the seconds. Copy every "
             "number written in digits exactly, in digits. Use the same form of address in all lines."
             + (f" The speaker is a {speaker}; use the matching grammatical gender." if speaker else ""))
+        if source == target:    # só refaz a fala: corrige a transcrição, sem traduzir
+            translator = (
+                f"You fix automatic transcripts of spoken {T}. The speaker has a foreign accent, so some words were misheard. "
+                f"Rewrite every numbered line in correct, natural {T}, repairing misheard words and grammar using context. "
+                "Keep the same meaning, order and length. Never invent, add or drop information. A sentence may continue on "
+                "the next line. Keep names, titles and numbers." + (f" The speaker is a {speaker}." if speaker else ""))
         reviewer = (
             f"You are a strict bilingual reviewer. Compare each {T} line with the {S} original. Set verdict to 'ok' if the "
             "meaning is the same, or 'wrong' if something was invented, dropped, repeated or changed. Natural rephrasing is "
@@ -197,7 +203,7 @@ def translate_and_review(edits: list[dict], source: str, target: str, progress, 
         def review(items):
             if not items:
                 return {}
-            r = ai.ask(reviewer, [(e["id"], f"{S}: {e['old_text']}\n   {T}: {e['new_text']}") for e in items],
+            r = ai.ask(reviewer, [(e["id"], f"{S}: {e['old_text']}\n   {T}{' (corrected)' if source == target else ''}: {e['new_text']}") for e in items],
                        ["reason", "verdict"], "Return a JSON list with n, reason, verdict.")
             bad = {n: d["reason"].strip() for n, d in r.items() if d["verdict"] == "wrong"}
             for e in items:   # números: conferência exata, sem depender da IA
@@ -208,7 +214,7 @@ def translate_and_review(edits: list[dict], source: str, target: str, progress, 
         prev = ""
         for b, part in enumerate(batches, 1):
             of = f" (parte {b} de {len(batches)})" if len(batches) > 1 else ""
-            tick("IA traduzindo com o contexto do vídeo…" + of)
+            tick(("IA corrigindo o texto…" if source == target else "IA traduzindo com o contexto do vídeo…") + of)
             ctx = f"\nPrevious lines, already translated, only for context:\n{prev}" if prev else ""
             got = ai.ask(translator + ctx, [(e["id"], f"({e['t_end'] - e['t_start']:.0f}s) {e['old_text']}") for e in part],
                          ["translation"], f"Return a JSON list with n and translation (the {T} translation, without the seconds).")

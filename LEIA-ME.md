@@ -34,10 +34,11 @@ Se essa IA não abrir, o app avisa e usa o tradutor simples (MADLAD-400), que er
 |---|---|
 | Sotaque nativo + timbre da pessoa | Pronúncia nativa e voz parecida. Mais lenta. |
 | Sotaque nativo, com outra voz | Mais rápida, mas é outra pessoa falando. |
-| Clonar a voz | A mais parecida, mas pode trazer o sotaque do idioma original. |
+| Clonar a voz | A mais parecida, mas **copia o sotaque** da pessoa do vídeo. |
 
-- Voz nativa: inglês, espanhol, português, francês (só feminina; na masculina a voz é clonada), italiano, japonês e chinês. Nos outros idiomas a voz é clonada.
+- Voz nativa: inglês, espanhol, português, francês (só feminina; na masculina usa a pronúncia dela com o timbre do homem), italiano, japonês e chinês. Nos outros idiomas a voz é clonada.
 - Na 1ª vez baixa também o conversor de timbre (alguns GB). Precisa de uns 6 GB de memória livre.
+- Se o vídeo já estiver falado no idioma escolhido, ele não traduz: corrige o texto e refaz a fala com pronúncia nativa. Serve para tirar sotaque.
 - O vídeo sai **sem lip-sync**. Para sincronizar a boca, siga depois as abas 4 e 5.
 - Música de fundo some onde há fala nova.
 

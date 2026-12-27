@@ -56,6 +56,12 @@ def catalog(lang: str | None, kind: str | None) -> list[str]:
     return CATALOG.get(lang or "", {}).get(kind or "", [])
 
 
+def other_gender(lang: str | None, kind: str | None) -> str | None:
+    """Sem voz nativa do tipo pedido (francês masculino), empresta a pronúncia da outra: o timbre troca a voz depois."""
+    vs = [] if catalog(lang, kind) else catalog(lang, "f" if kind == "m" else "m")
+    return vs[0] if vs else None
+
+
 def sample(v: str | None) -> str | None:
     f = ROOT / "amostras" / f"{v}.mp3"
     return str(f) if v and f.exists() else None

@@ -30,7 +30,7 @@ from core.translate import (LANG_NAMES, LANGS, ai_prompt, ensure_voicebox, make_
                             review_flags, split_sentences, temp_has_accent, translate)
 from core.reviewer import ReviewerError, translate_and_review
 from core.voicebox import DEFAULT_URL, ENGINES, Voicebox, VoiceboxError
-from core.voices import TimbreError, apply_timbre, catalog, native_voice, sample, voice_name
+from core.voices import TimbreError, apply_timbre, catalog, native_voice, other_gender, sample, voice_name
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -157,9 +157,9 @@ def step_transcribe(video_file, whisper_size, video_lang=AUTO, progress=gr.Progr
     media.to_wav(video, pdir / "audio_16k.wav", sr=16000, channels=1)  # para o Whisper
     progress(0.1, desc=f"Carregando Whisper ({whisper_size})… na 1ª vez ele baixa o modelo")
     lang = LANGS.get(video_lang) or detect_language(str(pdir / "audio_16k.wav"), whisper_size)
-    if avoid and lang == avoid:   # avisa antes de transcrever tudo
-        shutil.rmtree(pdir, ignore_errors=True)
-        raise gr.Error(f"Esse vídeo já é falado em {LANG_NAMES[lang]}. Em “Traduzir para”, escolha outro idioma.", duration=None)
+    if avoid and lang == avoid:
+        gr.Warning(f"Esse vídeo já é falado em {LANG_NAMES[lang]}. Vou manter o texto e só refazer a fala com pronúncia nativa. "
+                   "Se escolheu o idioma errado, recarregue a página e troque em “Traduzir para”.", duration=30)
     words = transcribe(str(pdir / "audio_16k.wav"), whisper_size, lang, progress=progress)
     if not words:
         raise gr.Error("Não encontrei fala nesse vídeo.")
@@ -586,8 +586,7 @@ def step_translate_text(video_file, target_label, voice_kind, whisper_size, prog
     target = LANGS[target_label]
     pdir, original, _, _ = step_transcribe(video_file, whisper_size, AUTO, progress, avoid=target)
     proj = load(pdir)
-    if proj["lang"] == target:
-        raise gr.Error(f"O vídeo já está em {target_label}. Escolha outro idioma.")
+    same = proj["lang"] == target
     if proj["lang"] not in LANG_NAMES:
         raise gr.Error(f"O idioma do vídeo ({proj['lang']}) não é suportado.")
     words = dicts_to_words(proj["words"])
@@ -603,9 +602,10 @@ def step_translate_text(video_file, target_label, voice_kind, whisper_size, prog
                              {"Feminina": "woman", "Masculina": "man"}.get(voice_kind, ""))
     except (ReviewerError, OSError) as err:   # sem a IA revisora, usa o tradutor simples
         note = f"\n\n⚠️ A IA revisora não funcionou ({err}). Usei o tradutor simples, que erra mais: revise com atenção."
-        progress(0.1, desc="Usando o tradutor simples… na 1ª vez ele baixa ~3 GB")
+        if not same:
+            progress(0.1, desc="Usando o tradutor simples… na 1ª vez ele baixa ~3 GB")
         try:
-            texts = translate([e["old_text"] for e in proj["edits"]], target, progress)
+            texts = [e["old_text"] for e in proj["edits"]] if same else translate([e["old_text"] for e in proj["edits"]], target, progress)
         except RuntimeError as err2:
             raise gr.Error(str(err2))
         for e, t in zip(proj["edits"], texts):
@@ -619,7 +619,11 @@ def step_translate_text(video_file, target_label, voice_kind, whisper_size, prog
     _cut_reference(pdir, proj)
     _save_report(pdir, proj["edits"])
     rows = _review_rows(proj["edits"])
-    msg = (f"✅ {len(rows)} frase(s) traduzidas" + ("" if note else " e revisadas pela IA") + ". Veja na tabela o que cada uma quer "
+    if same:
+        note = (f"\n\nℹ️ **Esse vídeo já é falado em {target_label}**, então não traduzi: só corrigi o texto. Para tirar o sotaque, "
+                "use uma opção de voz com **sotaque nativo**. A opção **Clonar** copia o sotaque.") + note.replace(
+                "Usei o tradutor simples, que erra mais: revise com atenção.", "O texto ficou como foi ouvido: revise com atenção.")
+    msg = (f"✅ {len(rows)} frase(s) {'corrigidas' if same else 'traduzidas'}" + ("" if note and not same else " e revisadas pela IA") + ". Veja na tabela o que cada uma quer "
            "dizer. Se quiser mudar algo, edite a coluna da tradução. Depois clique em **2) Ouvir os áudios** ou direto em **3) Gerar vídeo**."
            + note + _report(proj["edits"]))
     return pdir, original, rows, ai_prompt(proj["edits"], LANG_NAMES[proj["lang"]], target_label), "", msg
@@ -821,6 +825,11 @@ def _make_audios(pdir, review, voice_mode, voice_kind, voice_pick, voice_file, a
     if voice_mode != V_CLONE:
         kind = KINDS[voice_kind]
         voice = voice_pick if voice_pick in catalog(target, kind) else native_voice(target, _ref_wav(pdir, proj), kind)
+        borrowed = other_gender(target, kind) if voice is None else None
+        if borrowed:
+            voice, voice_mode = borrowed, V_TIMBRE
+            notes.append(f"Não há voz nativa {voice_kind.lower()} em {LANG_NAMES[target]}. Usei a pronúncia de outra voz nativa e "
+                         "apliquei o timbre da pessoa por cima, para não trazer sotaque.")
         if voice is None:
             notes.append(f"Não há voz nativa {voice_kind.lower()} em {LANG_NAMES[target]}, então a voz foi clonada e pode ter "
                          "sotaque.")
@@ -886,7 +895,7 @@ def _sources(proj):
     v = proj.get("native_voice")
     kind = "m" if (v or "")[1:2] == "m" else "f"
     who = "voz enviada" if proj.get("voice_ref") else "voz da pessoa"
-    return [(voice_name(x), x) for x in (catalog(proj["target_lang"], kind) if v else [])] + [(f"Clonar a {who}", "clone")]
+    return [(voice_name(x), x) for x in ((catalog(proj["target_lang"], kind) or [v]) if v else [])] + [(f"Clonar a {who}", "clone")]
 
 
 def show_phrase(pdir, eid):
@@ -987,6 +996,8 @@ def voice_options(target, voice_mode, voice_kind):
     vs = catalog(lang, kind)
     if not lang or not kind:
         info = "Escolha o idioma e se a voz é feminina ou masculina para ver as opções"
+    elif other_gender(lang, kind):
+        info = f"Não há voz {voice_kind.lower()} nativa em {target}: uso a pronúncia nativa com o timbre da pessoa"
     elif not vs:
         info = f"Não há voz {voice_kind.lower()} nativa em {target}: ela será clonada"
     else:

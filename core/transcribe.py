@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import re
 from dataclasses import asdict, dataclass
 
 _MODEL_CACHE: dict[str, object] = {}
@@ -30,12 +31,39 @@ def unload_models() -> None:
     gc.collect()
 
 
+# palavras muito comuns que só existem (ou quase) em cada idioma
+_COMMON = {
+    "en": set("the and of to is that you it for with this are your my from have was what not they which at".split()),
+    "fr": set("le les des est et une du dans qui il ce pour pas vous au sur avec je cette nous mais ou".split()),
+    "es": set("el los las y una es con para su lo como más pero este del al muy usted yo sin hay".split()),
+    "pt": set("o os as e uma é com para não um do da em você mais isso ao muito eu sem tem".split()),
+    "it": set("il gli e di che è una per non con della sono questo del nel anche più ma ha lo".split()),
+}
+
+
 def detect_language(wav_path: str, size: str = "small") -> str:
     """Idioma falado no vídeo (código de 2 letras), ouvindo até ~2 min."""
     from faster_whisper.audio import decode_audio
 
-    lang, _, _ = load_model(size).detect_language(audio=decode_audio(wav_path), language_detection_segments=4)
-    return lang
+    model, audio = load_model(size), decode_audio(wav_path)
+    win = 15 * 16000
+    starts = list(range(0, max(len(audio) - win // 2, 1), win))
+    starts = starts[::max(1, len(starts) // 8)][:8]     # até 8 pedaços espalhados pelo vídeo
+    score: dict[str, float] = {}
+    for a in starts:
+        for lang, p in model.detect_language(audio=audio[a:a + win])[2]:
+            score[lang] = score.get(lang, 0) + p / len(starts)
+    best = sorted(score, key=score.get, reverse=True)[:3]
+    if len(best) < 2 or score[best[1]] < 0.12 or best[0] not in _COMMON:
+        return best[0]
+    # na dúvida (sotaque forte engana o detector), olha em que língua saem as palavras
+    votes = dict.fromkeys(best, 0)
+    for lang in best[:2]:
+        segs, _ = model.transcribe(audio[:45 * 16000], language=lang, condition_on_previous_text=False)
+        words = re.findall(r"[^\W\d_]+", " ".join(s.text for s in segs).lower())
+        for b in best:
+            votes[b] += sum(w in _COMMON.get(b, ()) for w in words)
+    return max(best, key=lambda b: (votes[b], score[b]))
 
 
 def transcribe(wav_path: str, size: str = "small", language: str = "pt", progress=None) -> list[Word]:
