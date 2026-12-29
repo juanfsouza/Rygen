@@ -63,6 +63,26 @@ Para trocar o estilo de um vídeo pronto: **📂 Abrir um vídeo que já traduzi
 
 Quando há legenda antiga na imagem, todo estilo ganha uma caixa atrás para esconder o texto antigo. Em vídeo sem legenda, use **Só pôr as novas** para o estilo aparecer sem caixa.
 
+## Criar UGC (foto + texto = pessoa falando)
+
+1. Na aba **🎬 Criar UGC**, ponha a foto: nítida, da cintura para cima, com as mãos aparecendo, no formato do vídeo (vertical para Reels).
+2. Escreva o texto ou cole o roteiro inteiro. Em tabela **Tempo | Cena | Fala**, só a fala é lida e a cena vira gesto. Para pedir um gesto no texto, use colchetes: `[mostra as palmas]`.
+3. Escolha a voz (ou envie a sua gravação) e clique em **1) Ouvir a voz**. Confira o que ele vai falar.
+4. Escolha formato, movimento e legenda e clique em **2) Criar vídeo**.
+
+| Movimento | Resultado | Cota grátis por dia |
+|---|---|---|
+| Corpo e mãos (Vidu S3) | Gestos, tronco, cabelo e expressão | uns 20 s |
+| Só o rosto (SoulX-FlashHead) | Só a cabeça se mexe | perto de 1 min |
+
+- **Vidu S3:** a licença permite uso comercial, menos nos Estados Unidos, União Europeia, Reino Unido e Coreia do Sul. O vídeo sai com uma marca discreta "AI-generated" no canto, que não pode ser removida. This product is based on Vidu S3.
+- **SoulX-FlashHead:** Apache 2.0.
+- **A foto e a voz são enviadas para uma página pública do Hugging Face.** Use só imagem sua, de pessoa inventada ou de quem autorizou aquele vídeo e aquela fala.
+- Conecte a conta grátis do Hugging Face em **🔑 Conta grátis**, com uma chave do tipo Read. Ela fica na pasta do seu usuário do Windows, não na pasta do Rygen.
+- Se a cota acabar no meio, os trechos prontos ficam guardados. Volte em **📂 Continuar um UGC** no dia seguinte.
+- Trocar a legenda não gasta cota. Trocar foto, formato, texto, voz ou movimento gasta.
+- Detector de rosto: YuNet (MIT).
+
 ## Uso
 
 Com o Voicebox aberto, clique duas vezes em **`iniciar.bat`**. O app abre no navegador.

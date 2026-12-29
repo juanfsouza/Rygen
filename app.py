@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import random
 import re
@@ -23,14 +24,14 @@ from pathlib import Path
 
 import gradio as gr
 
-from core import assemble, captions, media, styles
+from core import assemble, captions, media, styles, ugc
 from core.edits import Edit, find_edits, pick_reference
 from core.transcribe import Word, detect_language, dicts_to_words, transcribe, unload_models, words_to_dicts
 from core.translate import (LANG_NAMES, LANGS, ai_prompt, ensure_voicebox, make_edits, parse_ai, reopen_voicebox,
                             review_flags, split_sentences, temp_has_accent, translate)
 from core.reviewer import ReviewerError, translate_and_review
 from core.voicebox import DEFAULT_URL, ENGINES, Voicebox, VoiceboxError
-from core.voices import TimbreError, apply_timbre, catalog, native_voice, other_gender, sample, voice_name
+from core.voices import CATALOG, TimbreError, apply_timbre, catalog, native_voice, other_gender, sample, voice_name
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -1196,6 +1197,218 @@ def step_final(pdir, table, progress=gr.Progress()):
     return step_assemble(pdir, table, False, progress)
 
 
+# ------------------------------------------------------------------ criar UGC
+
+UGC_LANGS = [n for n, c in LANGS.items() if CATALOG.get(c)]
+NO_CAPS = "Sem legendas"
+
+
+def ugc_voices(lang_label):
+    c = CATALOG.get(LANGS.get(lang_label), {})
+    vs = [(f"{voice_name(v)} · {'feminina' if k == 'f' else 'masculina'}", v) for k in "fm" for v in c.get(k, [])]
+    return gr.update(choices=vs, value=vs[0][1] if vs else None), gr.update(value=None, visible=False)
+
+
+def ugc_account():
+    name = ugc.account()
+    return (f"✅ Conta do Hugging Face conectada: **{name}**" if name else
+            "⚠️ Sem conta conectada. Funciona, mas a cota grátis sem conta é bem menor.")
+
+
+def ugc_connect(token):
+    try:
+        name = ugc.connect(token)
+    except ugc.UgcError as err:
+        raise gr.Error(str(err))
+    return "", f"✅ Conta do Hugging Face conectada: **{name}**"
+
+
+def _ugc_load(d) -> dict:
+    return json.loads((Path(d) / "ugc.json").read_text(encoding="utf-8"))
+
+
+def _ugc_save(d, u) -> None:
+    (Path(d) / "ugc.json").write_text(json.dumps(u, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def ugc_projects():
+    out = []
+    for d in sorted(PROJECTS.glob("ugc_*"), key=lambda d: d.stat().st_mtime, reverse=True):
+        try:
+            u = _ugc_load(d)
+        except (OSError, ValueError):
+            continue
+        done = "pronto" if (d / f"{d.name}_final.mp4").exists() else "incompleto"
+        out.append((f"{u['edits'][0]['new_text'][:45]}… · {d.name[4:]} · {done}", str(d)))
+    return out
+
+
+def ugc_open(d):
+    if not d:
+        raise gr.Error("Escolha um da lista.")
+    u, final = _ugc_load(d), Path(d) / f"{Path(d).name}_final.mp4"
+    v = str(final) if final.exists() else None
+    photo = u.get("photo")
+    return (d, u["text"], u["language"], gr.update(choices=ugc_voices(u["language"])[0]["choices"], value=u["voice"]),
+            str(Path(d) / "voz.wav"), photo if photo and Path(photo).exists() else None, v, v,
+            "Projeto aberto. Clique em **2) Criar vídeo** para continuar de onde parou.")
+
+
+def _ugc_speak(d: Path, texts, lang, voice, url, progress) -> list[Path]:
+    """Uma gravação por frase, com a voz nativa pronta."""
+    def go(vb):
+        pid, out = vb.preset_profile(voice, lang)["id"], []
+        for k, t in enumerate(texts, 1):
+            progress(0.1 + 0.8 * k / len(texts), desc=f"Gerando voz: frase {k} de {len(texts)}")
+            out.append(vb.generate(pid, t, d / f"frase_{k:02d}.wav", engine="kokoro", model_size=None, language=lang))
+        return out
+    try:
+        vb = ensure_voicebox(url, progress=progress)
+        try:
+            return go(vb)
+        except VoiceboxError as err:
+            if "espeak" not in str(err).lower() or not temp_has_accent():
+                raise
+            return go(reopen_voicebox(url, progress))
+    except VoiceboxError as err:
+        raise gr.Error(str(err))
+
+
+@one_at_a_time
+def step_ugc_voice(text, lang_label, voice, own_audio, url, progress=gr.Progress()):
+    """1ª parte: cria a fala (ou usa a gravação da pessoa) para ouvir antes de gastar a cota."""
+    d = PROJECTS / f"ugc_{time.strftime('%Y%m%d-%H%M%S')}"
+    if own_audio:
+        d.mkdir(parents=True)
+        wav = media.to_wav(own_audio, d / "voz.wav", sr=48000, channels=1)
+        a16 = media.to_wav(wav, d / "voz_16k.wav", sr=16000, channels=1)
+        progress(0.2, desc="Ouvindo a sua gravação para fazer as legendas…")
+        lang = detect_language(str(a16), "small")
+        words = transcribe(str(a16), "small", lang, progress=progress)
+        unload_models()
+        if not words:
+            raise gr.Error("Não encontrei fala nesse áudio.")
+        dur, edits, clock = media.probe(wav).duration, [], 0.0
+        spans = split_sentences(words)
+        for k, (a, b) in enumerate(spans, 1):
+            first, last = words[a].start, words[b - 1].end
+            end = dur if k == len(spans) else (last + words[b].start) / 2
+            edits.append({"id": k, "new_text": " ".join(w.text for w in words[a:b]), "lead": max(first - clock, 0),
+                          "tail": max(end - last, 0), "dur": end - clock})
+            clock = end
+        text = " ".join(e["new_text"] for e in edits)
+        lang_label = LANG_NAMES.get(lang, lang_label)
+    else:
+        lang = LANGS.get(lang_label)
+        scenes, script = ugc.parse_script(text or "")
+        lines = [(t, sc["do"]) for sc in scenes for t in ugc.sentences(sc["say"])]
+        texts = [t for t, _ in lines]
+        if not texts:
+            raise gr.Error("Escreva o que a pessoa vai falar, ou envie um áudio.")
+        if voice not in sum(CATALOG.get(lang, {}).values(), []):
+            raise gr.Error("Escolha o idioma e a voz.")
+        d.mkdir(parents=True)
+        wavs = _ugc_speak(d, texts, lang, voice, url, progress)
+        spans = ugc.join_voice(wavs, d / "voz.wav")
+        edits = [{"id": k, "new_text": t, "lead": 0.03, "tail": max(s["end"] - s["t1"], 0) + 0.03, "dur": s["end"] - s["t0"], "do": do}
+                 for k, ((t, do), s) in enumerate(zip(lines, spans), 1)]
+    u = {"text": text, "script": not own_audio and script, "language": lang_label, "lang": lang, "voice": voice, "edits": edits}
+    ends = [sum(e["dur"] for e in edits[:k]) for k in range(1, len(edits) + 1)]
+    u["parts"] = ugc.split_parts(d / "voz.wav", ends)
+    u["parts_body"] = ugc.split_parts(d / "voz.wav", ends, ugc.BODY_PART)
+    _ugc_save(d, u)
+    return str(d), str(d / "voz.wav"), _ugc_cost(u), gr.update(choices=ugc_projects())
+
+
+def _ugc_cost(u) -> str:
+    total = u["parts"][-1][1]
+    body, face = ugc.gpu_seconds(u["parts_body"], "body") / 60, ugc.gpu_seconds(u["parts"], "pro") / 60
+    msg = f"✅ Voz pronta: **{total:.0f} s**. Ouça e, se gostar, clique em **2) Criar vídeo**.\n\n"
+    if u.get("script"):
+        msg += "📋 Reconheci um **roteiro**. Só isto é falado; as cenas viram gestos:\n\n" + "\n".join(
+            f"- {e['new_text']}" + (f" *({e['do']})*" if e.get("do") else "") for e in u["edits"]) + "\n\n"
+    msg += (f"Gasto estimado da cota: uns **{body:.1f} min** com corpo e mãos ou **{face:.1f} min** só com o rosto. "
+            "A conta grátis tem 5 min a cada 24 horas.")
+    if body > 4:
+        msg += ("\n\n⚠️ Com corpo e mãos cabem uns 20 segundos por dia. O Rygen guarda os trechos prontos, e você continua no "
+                "dia seguinte.")
+    return msg
+
+
+@one_at_a_time
+def step_ugc_video(d, photo, fmt, quality, preset, camera, allowed, progress=gr.Progress()):
+    """2ª parte: anima a foto na nuvem, trecho por trecho, e monta o vídeo. Reaproveita o que já ficou pronto."""
+    if not d or not (Path(d) / "voz.wav").exists():
+        raise gr.Error("Primeiro clique em 1) Ouvir a voz.")
+    if not photo:
+        raise gr.Error("Escolha a foto da pessoa.")
+    if not allowed:
+        raise gr.Error("Marque que você pode usar a foto e a voz.")
+    d, u = Path(d), _ugc_load(d)
+    clips, n = [], 0
+    try:
+        import cv2
+        q, size = ugc.QUALITY[quality], ugc.SIZES[fmt]
+        img = ugc.read_photo(photo)
+        if q == "body":
+            send, base, box, full = ugc.frame_body(img, size)
+            if not full:
+                gr.Info("A foto não tem o formato do vídeo, então pus um fundo desfocado em volta para não cortar as mãos. "
+                        "Para encher a tela, use uma foto no mesmo formato.")
+        else:
+            base, box = ugc.frame_photo(img, size)
+            x, y, side = box
+            send = cv2.resize(base[y:y + side, x:x + side], (ugc.SIDE, ugc.SIDE), interpolation=cv2.INTER_AREA)
+        keep = d / f"foto{Path(photo).suffix.lower()}"
+        if Path(photo).resolve() != keep.resolve():
+            shutil.copy(photo, keep)
+        u["photo"] = str(keep)
+        u.setdefault("parts_body", u["parts"])       # projetos criados antes do modo corpo
+        if q == "body":
+            progress(0.01, desc="Planejando os gestos…")
+            ugc.plan_gestures(u["edits"], lambda v, desc=None: progress(0.02, desc=desc))
+        _ugc_save(d, u)
+        face = d / ("corpo.png" if q == "body" else "rosto.png")
+        face.write_bytes(cv2.imencode(".png", send)[1].tobytes())
+        parts = u["parts_body"] if q == "body" else u["parts"]
+        n = len(parts)
+        for k, (a, b) in enumerate(parts, 1):
+            wav = d / f"{q}_{k:02d}.wav"
+            secs = math.ceil((b - a) * 2) / 2            # a página de corpo só gera de meio em meio segundo
+            pad = ["-af", f"apad=whole_dur={secs + 0.05:.2f}"] if q == "body" else []
+            media.run(["-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", str(d / "voz.wav"), *pad, "-ar", "48000" if pad else "16000",
+                       "-ac", "1", str(wav)])
+            prompt = ugc.body_prompt(u["edits"], a, b) if q == "body" else ""
+            clip = d / f"{q}_{k:02d}_{ugc.sign(face, wav, q, prompt)}.mp4"
+            if not clip.exists():
+                tmp = clip.with_name("baixando.mp4")
+                ugc.animate(face, wav, tmp, q, lambda s, k=k: progress(0.05 + 0.75 * (k - 1) / n, desc=f"Trecho {k} de {n}: {s}…"),
+                            prompt, max(secs, 1.0))
+                tmp.replace(clip)
+            clips.append(clip)
+        raw, out = d / "sem_legenda.mp4", d / f"{d.name}_final.mp4"
+        tick = lambda v, desc=None: progress(0.8 + 0.1 * v, desc=desc)
+        if q == "body":
+            ugc.build_body(base, box, clips, parts, d / "voz.wav", raw, tick)
+        else:
+            ugc.build(base, box, clips, parts, d / "voz.wav", raw, camera, tick)
+        if preset == NO_CAPS:
+            shutil.copy(raw, out)
+        else:
+            ugc.add_captions(raw, out, u["edits"], styles.custom(preset), u["lang"], d,
+                             lambda v, desc=None: progress(0.9 + 0.1 * v, desc=desc))
+            unload_models()
+    except ugc.QuotaError as err:
+        done = len(clips)
+        more = (f" Já fiz {done} de {n} trecho(s) e guardei. Quando a cota voltar, clique em **2) Criar vídeo** de novo: ele "
+                "continua de onde parou.")
+        tip = "" if ugc.account() else " Conecte sua conta grátis do Hugging Face para ter mais cota."
+        raise gr.Error(f"{err}{more}{tip}".replace("**", ""), duration=None)
+    except (ugc.UgcError, RuntimeError) as err:
+        raise gr.Error(str(err), duration=None)
+    return str(out), str(out), f"✅ Pronto. Salvo em:\n`{out}`"
+
+
 def open_projects_folder():
     try:
         os.startfile(str(PROJECTS))  # type: ignore[attr-defined]
@@ -1216,7 +1429,7 @@ CAPS0, STYLE0 = last_style()
 with gr.Blocks(title="Rygen") as demo:
     cap_style = gr.State(STYLE0)
     pdir = gr.State(None)
-    gr.Markdown("# 🎙️ Rygen\nTraduza vídeos com voz parecida, sotaque nativo e legendas novas, ou corrija o que você falou errado.",
+    gr.Markdown("# 🎙️ Rygen\nTraduza vídeos com voz parecida, sotaque nativo e legendas novas, corrija o que você falou errado ou crie vídeos UGC com uma foto.",
                 elem_id="titulo")
 
     with gr.Tab("🌍 Traduzir vídeo"):
@@ -1300,6 +1513,52 @@ with gr.Blocks(title="Rygen") as demo:
                 tr_prompt = gr.Textbox(label="Copie isto", lines=8, interactive=False, buttons=["copy"])
                 tr_pasted = gr.Textbox(label="Cole aqui a resposta", lines=8)
             btn_ai = gr.Button("Usar esta tradução")
+
+    with gr.Tab("🎬 Criar UGC"):
+        gr.Markdown("Transforme uma **foto** e um **texto** numa pessoa falando para a câmera. A voz e a montagem são feitas no "
+                    "seu PC. A foto e a voz vão para uma página pública do Hugging Face (Vidu S3 ou SoulX-FlashHead), que gera a pessoa falando.")
+        ug_dir = gr.State(None)
+        with gr.Row():
+            with gr.Column():
+                ug_photo = gr.Image(label="Foto da pessoa (nítida, da cintura para cima, com as mãos aparecendo)", type="filepath",
+                                    sources=["upload", "clipboard"], height=300)
+                ug_text = gr.Textbox(label="O que a pessoa vai falar (ou o roteiro inteiro)", lines=5,
+                                     info="Pode colar uma tabela Tempo | Cena | Fala: só a fala é lida. Para pedir um gesto, use colchetes.",
+                                     placeholder="Ex.: [mostra as palmas] Você sabia que dá para organizar a semana em cinco minutos?")
+                with gr.Row():
+                    ug_lang = gr.Dropdown(UGC_LANGS, value="Português", label="Idioma do texto")
+                    _v = ugc_voices("Português")[0]
+                    ug_voice = gr.Dropdown(_v["choices"], value=_v["value"], label="Voz")
+                ug_sample = gr.Audio(label="Amostra", type="filepath", interactive=False, visible=False, autoplay=True)
+                with gr.Accordion("🎙️ Usar a minha gravação no lugar do texto (opcional)", open=False):
+                    ug_own = gr.Audio(label="Áudio com a fala completa", type="filepath", sources=["upload", "microphone"])
+                btn_ug_voice = gr.Button("1) Ouvir a voz", variant="primary")
+                ug_audio = gr.Audio(label="Voz pronta", type="filepath", interactive=False)
+                with gr.Row():
+                    ug_fmt = gr.Dropdown(list(ugc.SIZES), value=list(ugc.SIZES)[0], label="Formato")
+                    ug_quality = gr.Dropdown(list(ugc.QUALITY), value=list(ugc.QUALITY)[0], label="Movimento")
+                    ug_caps = gr.Dropdown([NO_CAPS, *styles.PRESETS], value="Viral", label="Estilo da legenda")
+                ug_cam = gr.Checkbox(value=True, label="Câmera viva: zoom leve a cada corte (só no modo rosto)")
+                gr.Markdown("⚠️ **Corpo e mãos** usa o **Vidu S3**. A licença permite uso comercial, menos nos **Estados Unidos, União "
+                            "Europeia, Reino Unido e Coreia do Sul**. Para anúncio nesses lugares, use **Só o rosto**.")
+                ug_ok = gr.Checkbox(label="A pessoa da foto sou eu, foi inventada por IA ou autorizou ESTE vídeo com ESTA fala, e posso usar a voz")
+                btn_ug_video = gr.Button("2) Criar vídeo", variant="primary")
+            with gr.Column():
+                ug_status = gr.Markdown()
+                ug_out = gr.Video(label="Vídeo UGC", interactive=False)
+                ug_file = gr.File(label="Baixar", interactive=False)
+                gr.Markdown("ℹ️ **Em anúncio, use a pessoa como apresentadora.** Depoimento de cliente (“eu usei e funcionou”) só vale "
+                            "com cliente de verdade: com pessoa inventada é propaganda enganosa e pode derrubar a sua conta.")
+                with gr.Accordion("🔑 Conta grátis do Hugging Face (aumenta a cota)", open=True):
+                    ug_acc = gr.Markdown()
+                    gr.Markdown("1. Crie a conta em [huggingface.co/join](https://huggingface.co/join).\n"
+                                "2. Abra [Access Tokens](https://huggingface.co/settings/tokens), clique em **Create new token** e "
+                                "escolha o tipo **Read**.\n3. Cole a chave aqui. Ela fica só neste PC. Não mande para ninguém.")
+                    ug_token = gr.Textbox(label="Chave (começa com hf_)", type="password")
+                    btn_ug_token = gr.Button("Conectar")
+                with gr.Accordion("📂 Continuar um UGC que já comecei", open=False):
+                    ug_list = gr.Dropdown(ugc_projects(), value=None, label="Projetos UGC")
+                    btn_ug_open = gr.Button("Abrir")
 
     with gr.Tab("1 · Transcrever"):
         with gr.Row():
@@ -1450,6 +1709,16 @@ with gr.Blocks(title="Rygen") as demo:
     btn_quick.click(step_quick, [pdir, table], [final_video, final_file, final_status])
     btn_final.click(step_final, [pdir, table], [final_video, final_file, final_status])
     btn_folder.click(open_projects_folder)
+    ug_lang.input(ugc_voices, ug_lang, [ug_voice, ug_sample], show_progress="hidden")
+    for ev in (ug_text.input, ug_lang.input, ug_voice.input, ug_own.upload, ug_own.stop_recording, ug_own.clear):
+        ev(lambda: (None, None), None, [ug_dir, ug_audio], show_progress="hidden")    # mudou a fala: a voz antiga não vale mais
+    ug_voice.input(play_sample, ug_voice, ug_sample, show_progress="hidden")
+    btn_ug_voice.click(step_ugc_voice, [ug_text, ug_lang, ug_voice, ug_own, vb_url], [ug_dir, ug_audio, ug_status, ug_list])
+    btn_ug_video.click(step_ugc_video, [ug_dir, ug_photo, ug_fmt, ug_quality, ug_caps, ug_cam, ug_ok], [ug_out, ug_file, ug_status])
+    btn_ug_token.click(ugc_connect, ug_token, [ug_token, ug_acc])
+    btn_ug_open.click(ugc_open, ug_list, [ug_dir, ug_text, ug_lang, ug_voice, ug_audio, ug_photo, ug_out, ug_file, ug_status])
+    demo.load(ugc_account, None, ug_acc, show_progress="hidden")
+    demo.load(lambda: gr.update(choices=ugc_projects()), None, ug_list, show_progress="hidden")
 
 
 if __name__ == "__main__":
