@@ -36,7 +36,7 @@ Se essa IA não abrir, o app avisa e usa o tradutor simples (MADLAD-400), que er
 | Sotaque nativo, com outra voz | Mais rápida, mas é outra pessoa falando. |
 | Clonar a voz | A mais parecida, mas **copia o sotaque** da pessoa do vídeo. |
 
-- Voz nativa: inglês, espanhol, português, francês (só feminina; na masculina usa a pronúncia dela com o timbre do homem), italiano, japonês e chinês. Nos outros idiomas a voz é clonada.
+- Voz nativa: inglês, espanhol, português, francês, italiano, japonês e chinês. Nos outros idiomas a voz é clonada.
 - Na 1ª vez baixa também o conversor de timbre (alguns GB). Precisa de uns 6 GB de memória livre.
 - Se o vídeo já estiver falado no idioma escolhido, ele não traduz: corrige o texto e refaz a fala com pronúncia nativa. Serve para tirar sotaque.
 - O vídeo sai **sem lip-sync**. Para sincronizar a boca, siga depois as abas 4 e 5.
@@ -44,7 +44,8 @@ Se essa IA não abrir, o app avisa e usa o tradutor simples (MADLAD-400), que er
 
 ### Escolher a voz e os áudios
 
-- **Qual voz**: escolha uma voz e ouça a amostra. A amostra toca a voz nativa pura, sem o timbre da pessoa. Francês só tem uma voz nativa. As japonesas não têm amostra.
+- **Qual voz**: escolha uma voz e ouça a amostra. A amostra toca a voz nativa pura, sem o timbre da pessoa. As japonesas não têm amostra.
+- Quantidade: inglês 28, português 23, espanhol 19, italiano 19, chinês 8, francês 7, japonês 5. A 1ª mulher e o 1º homem de cada lista são os originais do idioma (o francês só tem a mulher). As outras são vozes de outros idiomas que passaram num teste de sotaque.
 - **🎙️ Usar a voz de um áudio meu**: envie ou grave 6 a 30 segundos de uma pessoa falando, sem música. Vale para as opções **timbre** e **clonar**. Use só vozes com autorização.
 - **2) Ouvir os áudios** gera as vozes sem montar o vídeo. Em **🎧 Ouvir e escolher os áudios** você ouve cada frase, gera outra versão com outra voz, escolhe a versão ou põe a sua gravação.
 - **3) Gerar vídeo** usa o que você escolheu e só refaz as frases com texto ou voz diferente. Se trocar a voz do vídeo, as suas gravações ficam e as outras frases mudam.
@@ -82,6 +83,25 @@ Quando há legenda antiga na imagem, todo estilo ganha uma caixa atrás para esc
 - Se a cota acabar no meio, os trechos prontos ficam guardados. Volte em **📂 Continuar um UGC** no dia seguinte.
 - Trocar a legenda não gasta cota. Trocar foto, formato, texto, voz ou movimento gasta.
 - Detector de rosto: YuNet (MIT).
+
+## Recriar anúncio (trocar só as partes agressivas)
+
+1. Na aba **♻️ Recriar anúncio**, envie o vídeo e escreva **o que é verdade sobre o produto**: o que é, preço, bônus, garantia. É daí que a IA tira a força da oferta.
+2. Clique em **1) Achar o que é agressivo**. Só as falas agressivas vêm marcadas. As outras ficam com a voz e a imagem originais.
+3. Revise a tabela. Marque ou desmarque **troca**, edite a **fala nova** (vazia = corta) e a **cena por cima**.
+4. Opcional: **Criar as cenas da tabela** (nuvem) ou envie a sua foto ou vídeo para uma fala. A cena esconde a boca, que não acompanha a fala nova.
+5. **2) Ouvir as falas novas** e depois **3) Gerar vídeo**.
+6. Opcional: em **Testar aberturas**, gere um vídeo por gancho.
+
+- **Imagens (🖼️):** o Rygen olha as cenas e marca close extremo de rosto, rosto sério com rugas em destaque, anatomia, corte de pele e gosma. É o que costuma dar "Imagens e eventos negativos" no YouTube. Cubra essas falas com uma cena, mesmo quando a fala fica igual. Na 1ª vez ele baixa mais 1 GB.
+- **🔎 Buscar cenas prontas** usa vídeos do [Pixabay](https://pixabay.com). Precisa de uma chave grátis, que aparece em [pixabay.com/api/docs](https://pixabay.com/api/docs/) com a conta aberta. Ela fica na pasta do seu usuário do Windows, fora do Rygen. Não use a pessoa da cena como cliente nem como quem recomenda o produto.
+- **Jeito de falar:** direto, terceira pessoa, história do dia a dia ou jogo de palavras. No jogo de palavras, os dois sentidos têm que ser verdadeiros.
+- **O que conta como agressivo:** resultado com prazo ou garantido, cura, ataque a médico ou tratamento, vergonha do corpo ou da idade, depoimento de resultado, segredo, escassez falsa.
+- **⚠️ precisa de prova:** médico, estudo, origem do método, explicação sobre o corpo. Deixe só se for verdade e você puder mostrar.
+- O Rygen não lê o texto escrito na imagem nem reconhece pessoas famosas. Confira isso e a página de venda.
+- A IA pode errar para os dois lados, e nada garante aprovação do anúncio.
+- As cenas usam FLUX.2 klein 4B e Wan 2.2 (Apache 2.0) em páginas públicas do Hugging Face, com a cota grátis da conta. Só a descrição da cena vai para lá, não o seu vídeo. Se a cota acabar, as prontas ficam guardadas.
+- Se o vídeo tem música de fundo, ela para nas falas trocadas.
 
 ## Uso
 

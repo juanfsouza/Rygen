@@ -23,7 +23,7 @@ NATIVE = {
     "en": {"f": {"af_heart": 199, "af_aoede": 174, "af_kore": 152}, "m": {"am_michael": 119}},
     "es": {"f": {"ef_dora": 0}, "m": {"em_alex": 0}},
     "pt": {"f": {"pf_dora": 0}, "m": {"pm_alex": 0}},
-    "fr": {"f": {"ff_siwis": 0}},
+    "fr": {"f": {"ff_siwis": 0}, "m": {"em_alex": 133, "im_nicola": 91}},     # sem homem francês: os dois que soam mais nativos
     "it": {"f": {"if_sara": 0}, "m": {"im_nicola": 0}},
     "ja": {"f": {"jf_alpha": 0}, "m": {"jm_kumo": 0}},
     "zh": {"f": {"zf_xiaoxiao": 0}, "m": {"zm_yunxi": 0}},
@@ -35,7 +35,7 @@ CATALOG = {
     "en": {"f": ["af_heart", "af_bella", "af_aoede", "af_kore", "af_sarah", "af_nova", "af_alloy", "af_sky", "af_jessica",
                  "af_river", "af_nicole", "bf_emma", "bf_isabella", "bf_alice", "bf_lily"],
            "m": ["am_michael", "am_fenrir", "am_puck", "am_echo", "am_eric", "am_liam", "am_onyx", "am_adam",
-                 "bm_george", "bm_fable", "bm_lewis", "bm_daniel"]},
+                 "am_santa", "bm_george", "bm_fable", "bm_lewis", "bm_daniel"]},
     "es": {"f": ["ef_dora"], "m": ["em_alex"]},
     "pt": {"f": ["pf_dora"], "m": ["pm_alex"]},
     "fr": {"f": ["ff_siwis"]},
@@ -44,12 +44,48 @@ CATALOG = {
     "zh": {"f": ["zf_xiaoxiao", "zf_xiaobei", "zf_xiaoni", "zf_xiaoyi"],
            "m": ["zm_yunxi", "zm_yunjian", "zm_yunxia", "zm_yunyang"]},
 }
+# Vozes de outros idiomas do Kokoro que passaram no teste de sotaque (detector de idioma e transcrição) e são diferentes entre si.
+# A pronúncia vem do idioma escolhido; a voz só empresta o timbre.
+EXTRA = {
+    "pt": {"f": ["bf_lily", "af_river", "af_sky", "hf_alpha", "if_sara", "af_nova", "af_jessica",
+                 "af_alloy", "af_sarah"],
+           "m": ["am_eric", "pm_santa", "bm_george", "bm_daniel", "am_liam", "im_nicola", "am_fenrir",
+                 "am_michael", "hm_psi", "am_adam", "am_onyx", "hm_omega"]},
+    "es": {"f": ["hf_alpha", "hf_beta", "if_sara", "bf_alice", "bf_isabella", "af_sky", "af_jessica",
+                 "bf_emma"],
+           "m": ["hm_omega", "hm_psi", "bm_daniel", "bm_lewis", "am_fenrir", "am_adam", "am_onyx",
+                 "am_echo", "am_michael"]},
+    "it": {"f": ["bf_lily", "ef_dora", "bf_alice", "bf_isabella", "hf_beta", "hf_alpha", "bf_emma"],
+           "m": ["em_alex", "pm_santa", "bm_george", "am_adam", "bm_lewis", "hm_psi", "hm_omega",
+                 "am_michael", "am_onyx", "bm_fable"]},
+    "fr": {"f": ["if_sara", "ef_dora", "hf_alpha"],
+           "m": ["em_alex", "im_nicola", "pm_santa"]},
+}
+for _l, _k in EXTRA.items():
+    for _g, _v in _k.items():
+        CATALOG[_l].setdefault(_g, []).extend(_v)
+# altura típica de cada voz, em Hz, só para descrever na lista
+HZ = {
+    "af_alloy": 145, "af_aoede": 180, "af_bella": 198, "af_heart": 196, "af_jessica": 206, "af_kore": 152, "af_nova": 164,
+    "af_river": 177, "af_sarah": 190, "af_sky": 158, "am_adam": 121, "am_echo": 109, "am_eric": 160, "am_fenrir": 140,
+    "am_liam": 126, "am_michael": 116, "am_onyx": 88, "am_puck": 111, "bf_alice": 213, "bf_emma": 180, "bf_isabella": 200,
+    "bf_lily": 195, "bm_daniel": 125, "bm_fable": 119, "bm_george": 142, "bm_lewis": 99, "ef_dora": 174, "em_alex": 133,
+    "em_santa": 139, "ff_siwis": 205, "hf_alpha": 208, "hf_beta": 182, "hm_omega": 131, "hm_psi": 137, "if_sara": 214,
+    "im_nicola": 91, "pf_dora": 178, "pm_alex": 136, "pm_santa": 142,
+}
+NAMES = {"alpha": "Anika", "beta": "Diya", "omega": "Arjun", "psi": "Rohan", "santa": "Noel"}     # nomes mais fáceis
+HOME = {"a": "en", "b": "en", "e": "es", "f": "fr", "h": "hi", "i": "it", "j": "ja", "p": "pt", "z": "zh"}
 ACCENT = {"a": " (americana)", "b": " (britânica)"}
 
 
-def voice_name(v: str) -> str:
-    note = " · sussurrada" if v == "af_nicole" else ""
-    return v[3:].capitalize() + ACCENT.get(v[0], "") + note
+def voice_name(v: str, lang: str | None = None) -> str:
+    """Nome para a lista. Falando outro idioma, a voz não tem o sotaque de origem, então ele não aparece."""
+    name = v[3:].capitalize() if v[0] in "jz" else NAMES.get(v[3:], v[3:].capitalize())
+    hz = HZ.get(v)
+    low, high = (165, 195) if v[1] == "f" else (115, 150)
+    tone = "" if not hz else " · grave" if hz < low else " · aguda" if hz > high else " · média"
+    accent = ACCENT.get(v[0], "") if lang in (None, HOME[v[0]]) else ""
+    return name + accent + tone + (" · sussurrada" if v == "af_nicole" else "")
 
 
 def catalog(lang: str | None, kind: str | None) -> list[str]:
@@ -62,9 +98,11 @@ def other_gender(lang: str | None, kind: str | None) -> str | None:
     return vs[0] if vs else None
 
 
-def sample(v: str | None) -> str | None:
-    f = ROOT / "amostras" / f"{v}.mp3"
-    return str(f) if v and f.exists() else None
+def sample(v: str | None, lang: str | None = None) -> str | None:
+    if not v or v[:1] not in HOME:
+        return None
+    f = ROOT / "amostras" / (f"{v}.mp3" if lang in (None, HOME[v[0]]) else f"{lang}_{v}.mp3")
+    return str(f) if f.exists() else None
 
 
 class TimbreError(RuntimeError):

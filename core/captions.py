@@ -84,6 +84,11 @@ def new_words(proj: dict, pieces, audio_16k: Path, lang: str) -> list[W]:
     out: list[W] = []
     for p, clock, d in _timeline(pieces):
         if p.kind != "new":
+            if proj.get("recreate"):     # no Recriar, as falas mantidas também ganham legenda
+                for ph in proj["phrases"]:
+                    for w in proj["words"][ph["w_start"]:ph["w_end"]]:
+                        if p.t0 <= (w["start"] + w["end"]) / 2 < p.t1:
+                            out.append(W(w["text"].strip(), clock + max(w["start"] - p.t0, 0), clock + min(w["end"], p.t1) - p.t0, -ph["id"]))
             continue
         e = edits[p.edit_id]
         text = e["new_text"].strip()

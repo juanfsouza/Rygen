@@ -5,6 +5,7 @@ encurta o que não cabe no tempo → explica em português o que cada frase fina
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ ZIP_SHA = "739307e99597efa807d3690d4a3ead65d5a2239006b55f6073b507b4a58776a0"
 MODEL = ("unsloth/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-Q4_K_M.gguf")
 ENGLISH = {"en": "English", "es": "Spanish", "pt": "Brazilian Portuguese", "fr": "French", "it": "Italian",
            "de": "German", "ru": "Russian", "ja": "Japanese", "ko": "Korean", "zh": "Chinese"}
+EYES = (MODEL[0], "mmproj-F16.gguf")     # a parte da IA que enxerga imagens (1 GB)
 BATCH = 20
 MAX_CPS = 22     # letras por segundo ao encurtar
 TOO_LONG = 25    # só encurta acima disto; antes, o app acelera um pouco a fala e desacelera a imagem
@@ -60,21 +62,23 @@ def _server_exe(progress) -> str:
     return str(next(BIN.rglob("llama-server.exe")))
 
 
-def _model(progress) -> str:
+def _model(progress, which=None, size="5 GB") -> str:
     from huggingface_hub import hf_hub_download
+    which = which or MODEL
     try:
-        return hf_hub_download(*MODEL, local_files_only=True)
+        return hf_hub_download(*which, local_files_only=True)
     except Exception:
-        progress(0.1, desc="Baixando a IA revisora (5 GB, só na 1ª vez, pode demorar bastante)")
-        return hf_hub_download(*MODEL)
+        progress(0.1, desc=f"Baixando a IA ({size}, só na 1ª vez, pode demorar bastante)")
+        return hf_hub_download(*which)
 
 
 class _AI:
     # 1º placa de vídeo; 2º placa com menos carga; 3º só o processador (lento, mas funciona)
     MODES = ([], ["-ngl", "16", "-b", "256", "-ub", "128"], ["-ngl", "0"])
 
-    def __init__(self, progress):
+    def __init__(self, progress, eyes=False):
         self.exe, self.model = _server_exe(progress), _model(progress)
+        self.extra = ["--mmproj", _model(progress, EYES, "1 GB"), "--image-min-tokens", "280", "--image-max-tokens", "280"] if eyes else []
         self.log = open(ROOT / "ia_revisora.log", "w", encoding="utf-8", errors="replace")
         self.p, self.mode, self.progress = None, 0, progress
         try:
@@ -92,7 +96,7 @@ class _AI:
                 self.url = f"http://127.0.0.1:{s.getsockname()[1]}"
             self.p = subprocess.Popen(
                 [self.exe, "-m", self.model, "--host", "127.0.0.1", "--port", self.url.rsplit(":", 1)[1], "-c", "8192",
-                 "-np", "1", "--reasoning-budget", "0", *self.MODES[self.mode]],
+                 "-np", "1", "--reasoning-budget", "0", *self.MODES[self.mode], *self.extra],
                 stdout=self.log, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if self._ready():
                 return
@@ -152,6 +156,20 @@ class _AI:
                 self._open()
         ids = {n for n, _ in lines}
         return {d["n"]: d for d in data if d["n"] in ids}
+
+    def look(self, jpg: bytes, system: str, fields: dict[str, str]) -> dict:
+        """Descreve uma imagem, com um texto curto em cada campo."""
+        schema = {"type": "object", "additionalProperties": False, "required": list(fields),
+                  "properties": {k: {"type": "string"} for k in fields}}
+        ask = "Return JSON, a few words in each field:\n" + "\n".join(f"- {k}: {v}" for k, v in fields.items())
+        url = "data:image/jpeg;base64," + base64.b64encode(jpg).decode()
+        r = self._http("post", "/v1/chat/completions", timeout=300, json={
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": ask}]}],
+            "temperature": 0.1, "max_tokens": 300, "chat_template_kwargs": {"enable_thinking": False},
+            "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}})
+        r.raise_for_status()
+        return json.loads(r.json()["choices"][0]["message"]["content"])
 
     def close(self, log=True):
         if self.p and self.p.poll() is None:

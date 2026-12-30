@@ -24,7 +24,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from core import assemble, captions, media, styles, ugc
+from core import assemble, captions, media, recreate, stock, styles, ugc
 from core.edits import Edit, find_edits, pick_reference
 from core.transcribe import Word, detect_language, dicts_to_words, transcribe, unload_models, words_to_dicts
 from core.translate import (LANG_NAMES, LANGS, ai_prompt, ensure_voicebox, make_edits, parse_ai, reopen_voicebox,
@@ -757,7 +757,7 @@ def _voice_label(proj) -> str:
     who = "voz enviada" if proj.get("voice_ref") else "voz da pessoa"
     if not proj["native_voice"]:
         return f"{who} clonada"
-    return voice_name(proj["native_voice"]) + (f" + timbre da {who}" if proj["timbre"] else "")
+    return voice_name(proj["native_voice"], proj.get("target_lang")) + (f" + timbre da {who}" if proj["timbre"] else "")
 
 
 def _speak_edits(pdir, proj, todo, url, engine_label, progress) -> list[str]:
@@ -840,7 +840,7 @@ def _make_audios(pdir, review, voice_mode, voice_kind, voice_pick, voice_file, a
         for e in proj["edits"]:
             if "native" in (e.get("made") or {}):
                 e["locked"] = False
-        own = [e["id"] for e in proj["edits"] if e.get("locked") and _fresh(proj, e)]
+        own = [e["id"] for e in proj["edits"] if e.get("locked") and not e.get("keep") and _fresh(proj, e)]
         if own:
             notes.append(f"Mantive a sua gravação nas frases {own}. Para trocar, escolha outra versão em "
                          "**Ouvir e escolher os áudios**.")
@@ -896,7 +896,7 @@ def _sources(proj):
     v = proj.get("native_voice")
     kind = "m" if (v or "")[1:2] == "m" else "f"
     who = "voz enviada" if proj.get("voice_ref") else "voz da pessoa"
-    return [(voice_name(x), x) for x in ((catalog(proj["target_lang"], kind) or [v]) if v else [])] + [(f"Clonar a {who}", "clone")]
+    return [(voice_name(x, proj["target_lang"]), x) for x in ((catalog(proj["target_lang"], kind) or [v]) if v else [])] + [(f"Clonar a {who}", "clone")]
 
 
 def show_phrase(pdir, eid):
@@ -1003,13 +1003,14 @@ def voice_options(target, voice_mode, voice_kind):
         info = f"Não há voz {voice_kind.lower()} nativa em {target}: ela será clonada"
     else:
         info = f"{len(vs)} voz(es) em {target}. Escolha uma para ouvir a amostra"
-    return (gr.update(choices=[("Automática (tom mais próximo do original)", AUTO_VOICE), *[(voice_name(v), v) for v in vs]],
+    return (gr.update(choices=[("Automática (tom mais próximo do original)", AUTO_VOICE), *[(voice_name(v, lang), v) for v in vs]],
                       value=AUTO_VOICE, interactive=True, info=info), gr.update(value=None, visible=False))
 
 
-def play_sample(v):
-    f = sample(v)
-    return gr.update(value=f, visible=bool(f), label=f"Amostra: {voice_name(v)}" if f else "Amostra")
+def play_sample(v, lang_label):
+    lang = LANGS.get(lang_label)
+    f = sample(v, lang)
+    return gr.update(value=f, visible=bool(f), label=f"Amostra: {voice_name(v, lang)}" if f else "Amostra")
 
 
 @one_at_a_time
@@ -1167,7 +1168,7 @@ def done_projects() -> list[tuple[str, str]]:
             p = load(str(d))
         except (OSError, ValueError):
             continue
-        if p.get("target_lang") and any(e.get("seg") and Path(e["seg"]).exists() for e in p.get("edits", [])):
+        if p.get("target_lang") and not p.get("recreate") and any(e.get("seg") and Path(e["seg"]).exists() for e in p.get("edits", [])):
             name = re.sub(r"_\d{8}-\d{6}$", "", d.name)
             when = re.search(r"_(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)", d.name)
             tag = f" · {when[3]}/{when[2]} {when[4]}:{when[5]}" if when else ""
@@ -1204,8 +1205,9 @@ NO_CAPS = "Sem legendas"
 
 
 def ugc_voices(lang_label):
-    c = CATALOG.get(LANGS.get(lang_label), {})
-    vs = [(f"{voice_name(v)} · {'feminina' if k == 'f' else 'masculina'}", v) for k in "fm" for v in c.get(k, [])]
+    lang = LANGS.get(lang_label)
+    c = CATALOG.get(lang, {})
+    vs = [(f"{voice_name(v, lang)} · {'feminina' if k == 'f' else 'masculina'}", v) for k in "fm" for v in c.get(k, [])]
     return gr.update(choices=vs, value=vs[0][1] if vs else None), gr.update(value=None, visible=False)
 
 
@@ -1409,6 +1411,458 @@ def step_ugc_video(d, photo, fmt, quality, preset, camera, allowed, progress=gr.
     return str(out), str(out), f"✅ Pronto. Salvo em:\n`{out}`"
 
 
+# ------------------------------------------------------------------ recriar anúncio
+
+RC_HEADERS = ["#", "troca", "fala original", "fala nova", "em português", "cena por cima", "por quê"]
+RC_KINDS = {"Vídeo curto (gasta mais cota)": "video", "Foto com zoom lento (economiza)": "foto"}
+RC_ERR = "Primeiro clique em 1) Achar o que é agressivo."
+
+
+def _rc_need(pdir) -> dict:
+    if not pdir or not (Path(pdir) / "project.json").exists():
+        raise gr.Error(RC_ERR)
+    proj = load(pdir)
+    if not proj.get("phrases"):
+        raise gr.Error(RC_ERR)
+    return proj
+
+
+def _rc_rows(proj) -> list[list]:
+    def why(p):
+        return " · ".join(x for x in (p.get("why"), p.get("doubt"), p.get("proof") and "⚠️ precisa de prova: deixe só se for verdade e você puder mostrar",
+                                      p.get("image_bad") and f"🖼️ {p['image_bad']}") if x)
+    return [[p["id"], bool(p["change"]), p["old_text"], p["new_text"] if p["change"] else "", p.get("meaning", ""), p.get("scene", ""), why(p)]
+            for p in proj["phrases"]]
+
+
+def _rc_read(pdir, table) -> dict:
+    """Passa para o projeto o que a pessoa mudou na tabela."""
+    proj = _rc_need(pdir)
+    rows = table.values.tolist() if hasattr(table, "values") else (table or [])
+    by_id = {p["id"]: p for p in proj["phrases"]}
+    for r in rows:
+        p = by_id.get(int(r[0])) if r and r[0] not in (None, "") else None
+        if not p:
+            continue
+        change, text, scene = str(r[1]).lower() in ("true", "1", "1.0"), str(r[3] or "").strip(), str(r[5] or "").strip()
+        if change and text != p["new_text"]:
+            p.update(meaning="", doubt="")
+        p.update(change=change, scene=scene, new_text=text if change else p["old_text"])
+    save(pdir, proj)
+    return proj
+
+
+@one_at_a_time
+def step_rc_analyse(video_file, facts, level, style, whisper_size, progress=gr.Progress()):
+    """1ª parte: ouve o anúncio, marca as falas agressivas e sugere versões."""
+    pdir, _, _, _ = step_transcribe(video_file, whisper_size, AUTO, progress)
+    proj = load(pdir)
+    if proj["lang"] not in LANG_NAMES:
+        raise gr.Error(f"O idioma do vídeo ({proj['lang']}) não é suportado.")
+    words = dicts_to_words(proj["words"])
+    spans = split_sentences(words)
+    unload_models()
+    ph = make_edits(words, spans, [" ".join(w.text for w in words[a:b]) for a, b in spans], proj["info"]["duration"])
+    if not ph:
+        raise gr.Error("Não encontrei frases nesse vídeo.")
+    note = ""
+    try:
+        recreate.screen_images(Path(pdir) / proj["video"], ph, proj["info"]["duration"], progress)
+    except Exception as err:         # sem a visão, a análise das falas continua
+        print("Leitura das imagens falhou:", repr(err)[:400], flush=True)
+        note = "\n\n⚠️ Não consegui analisar as **imagens** do vídeo. Confira você cada cena."
+    try:
+        recreate.analyse(ph, proj["lang"], recreate.LEVELS[level], facts or "", progress, style)
+    except (ReviewerError, OSError) as err:
+        note += (f"\n\n⚠️ A IA não funcionou ({err}). Marquei só o que a lista de palavras pegou. Escreva você as falas novas.")
+        for p in ph:
+            f = recreate.flags(p["old_text"])
+            p.update(risk=bool(f), why=", ".join(f), proof=False, new_text="" if f else p["old_text"], scene="", meaning="", doubt="")
+    for p in ph:
+        p["change"] = p["risk"]
+    ref = pick_reference(words, [])
+    proj.update(recreate=True, phrases=ph, facts=facts or "", target_lang=proj["lang"], edits=[], bank={}, scenes={},
+                reference={"t0": round(ref[0], 2), "t1": round(ref[1], 2), "text": ref[2]})
+    save(pdir, proj)
+    _cut_reference(pdir, proj)
+    bad, cut, proof = [p for p in ph if p["change"]], [p for p in ph if p["change"] and not p["new_text"]], [p for p in ph if p.get("proof")]
+    msg = (f"✅ {len(ph)} falas em {LANG_NAMES[proj['lang']]}: **{len(bad)} agressivas**, com troca sugerida, e {len(ph) - len(bad)} mantidas com a "
+           "voz e a imagem originais. Leia a tabela, desmarque ou edite o que quiser.")
+    if cut:
+        msg += f"\n\n✂️ Sugiro cortar {len(cut)}: não achei versão honesta. Se quiser manter o momento, escreva a sua."
+    if proof:
+        msg += f"\n\n⚠️ {len(proof)} fala(s) afirmam algo que **precisa de prova** (médico, estudo, origem, como o corpo funciona)."
+    if not (facts or "").strip():
+        msg += "\n\n💡 Você não escreveu os fatos do produto. Com preço, bônus e garantia reais, as falas novas ficam bem mais fortes."
+    img = [p for p in ph if p.get("image_bad") and not (p["change"] and not p["new_text"])]
+    if img:
+        msg += (f"\n\n🖼️ **{len(img)} fala(s) têm imagem que o YouTube costuma limitar** (veja em “por quê”). Trocar só a fala não resolve: cubra "
+                "com uma cena, mesmo onde a fala fica igual.")
+    return pdir, _rc_rows(proj), msg + note, _rc_choices(proj), gr.update(choices=rc_projects()), ""
+
+
+def _rc_choices(proj):
+    ch = [(f"#{p['id']} — {(p['new_text'] or p['old_text'])[:70]}", p["id"]) for p in proj["phrases"]]
+    first = next((p["id"] for p in proj["phrases"] if p["change"] and p["new_text"]), ch[0][1])
+    return gr.update(choices=ch, value=first)
+
+
+def _rc_scene(proj, p) -> str | None:
+    """O arquivo que cobre esta fala: o da pessoa ou o da nuvem, se ainda combina com o texto da cena."""
+    s = proj["scenes"].get(str(p["id"]))
+    if not s or not Path(s["file"]).exists():
+        return None
+    return s["file"] if s.get("own") or (p.get("scene") and s.get("scene") == p["scene"]) else None
+
+
+def step_rc_own_scene(pdir, table, pid, file, remove=False):
+    proj = _rc_read(pdir, table)
+    if not pid:
+        raise gr.Error("Escolha a fala.")
+    if remove:
+        proj["scenes"].pop(str(pid), None)
+        next(p for p in proj["phrases"] if p["id"] == pid)["scene"] = ""
+        save(pdir, proj)
+        return f"A fala {pid} volta a mostrar a imagem original.", _rc_rows(proj), None
+    if not file:
+        raise gr.Error("Envie a foto ou o vídeo.")
+    src = Path(file)
+    keep = Path(pdir) / "cenas" / f"sua_{pid:02d}_{int(time.time())}{src.suffix.lower()}"
+    keep.parent.mkdir(exist_ok=True)
+    shutil.copy2(src, keep)
+    proj["scenes"][str(pid)] = {"file": str(keep), "own": True}
+    save(pdir, proj)
+    return f"✅ A fala {pid} vai mostrar o seu arquivo.", _rc_rows(proj), None
+
+
+def _rc_uncovered(proj) -> list[dict]:
+    return [p for p in proj["phrases"] if p.get("scene") and not (p["change"] and not p["new_text"]) and not _rc_scene(proj, p)]
+
+
+def rc_stock_status():
+    return "✅ Pixabay conectado." if stock.key() else "⚠️ Falta conectar o Pixabay (grátis, uma vez só)."
+
+
+def rc_stock_connect(k):
+    try:
+        stock.connect(k)
+    except stock.StockError as err:
+        raise gr.Error(str(err))
+    return "", rc_stock_status()
+
+
+def _rc_get_stock(pdir, proj, p, progress, done, total) -> bool:
+    info, folder = proj["info"], Path(pdir) / "cenas"
+    folder.mkdir(exist_ok=True)
+    q = proj["stock_queries"][p["scene"]]
+    used = set(proj.setdefault("stock_used", []))
+    v = stock.pick(stock.search(q, info["width"] / max(info["height"], 1)), p["t_end"] - p["t_start"], used)
+    if not v:
+        return False
+    progress(0.2 + 0.75 * done / total, desc=f"Baixando a cena {done + 1} de {total}: {q}")
+    f = stock.download(v, info["height"], folder / f"pixabay_{v['id']}.mp4")
+    proj["stock_used"].append(v["id"])
+    proj["scenes"][str(p["id"])] = {"file": str(f), "scene": p["scene"], "credit": v.get("user", ""), "url": v.get("pageURL", "")}
+    save(pdir, proj)
+    return True
+
+
+def _rc_queries(pdir, proj, ps, progress) -> None:
+    known = proj.setdefault("stock_queries", {})
+    new = [p for p in ps if p["scene"] not in known]
+    if new:
+        got = {}
+        try:
+            got = recreate.stock_queries(new, progress)
+        except Exception as err:
+            print("IA das buscas:", repr(err)[:300], flush=True)
+        for p in new:
+            known[p["scene"]] = got.get(p["id"]) or p["scene"]
+        save(pdir, proj)
+
+
+@one_at_a_time
+def step_rc_stock(pdir, table, progress=gr.Progress()):
+    """Cobre com vídeos prontos do Pixabay todas as falas que têm cena escrita na tabela."""
+    proj = _rc_read(pdir, table)
+    todo = _rc_uncovered(proj)
+    if not todo:
+        raise gr.Error("Não há cena nova para buscar. Escreva na coluna “cena por cima” das falas que quer cobrir.")
+    if not stock.key():
+        raise gr.Error("Conecte a chave grátis do Pixabay, logo abaixo do botão.")
+    _rc_queries(pdir, proj, todo, progress)
+    miss = []
+    try:
+        for k, p in enumerate(todo):
+            if not _rc_get_stock(pdir, proj, p, progress, k, len(todo)):
+                miss.append(p["id"])
+    except stock.StockError as err:
+        raise gr.Error(f"{err} As cenas já baixadas ficaram guardadas.")
+    msg = f"✅ {len(todo) - len(miss)} cena(s) prontas. Veja embaixo. Se uma não combinar, escolha a fala e clique em **Outra opção**."
+    if miss:
+        msg += f"\n\n⚠️ Não achei cena para as falas {miss}. Escreva a cena de um jeito mais simples."
+    return msg, _rc_gallery(proj)
+
+
+@one_at_a_time
+def step_rc_stock_other(pdir, table, pid, progress=gr.Progress()):
+    proj = _rc_read(pdir, table)
+    p = next((p for p in proj["phrases"] if p["id"] == pid), None)
+    if not p or not p.get("scene"):
+        raise gr.Error("Escolha uma fala que tenha texto em “cena por cima”.")
+    _rc_queries(pdir, proj, [p], progress)
+    try:
+        ok = _rc_get_stock(pdir, proj, p, progress, 0, 1)
+    except stock.StockError as err:
+        raise gr.Error(str(err))
+    if not ok:
+        raise gr.Error("Acabaram as opções para essa cena. Escreva outra descrição.")
+    return f"✅ Troquei a cena da fala {pid}.", _rc_gallery(proj)
+
+
+@one_at_a_time
+def step_rc_scenes(pdir, table, kind, progress=gr.Progress()):
+    """Cria na nuvem as cenas escritas na tabela. Guarda cada uma, para continuar depois se a cota acabar."""
+    proj = _rc_read(pdir, table)
+    kind = RC_KINDS[kind]
+    todo = _rc_uncovered(proj)
+    if not todo:
+        raise gr.Error("Não há cena nova para criar. Escreva na coluna “cena por cima” das falas que quer cobrir.")
+    info, folder, done = proj["info"], Path(pdir) / "cenas", 0
+    folder.mkdir(exist_ok=True)
+    known = proj.setdefault("scene_prompts", {})
+    new = [p for p in todo if p["scene"] not in known]
+    if new:
+        for pid, pr in recreate.scene_prompts(new, progress).items():
+            known[next(p["scene"] for p in new if p["id"] == pid)] = list(pr)
+        save(pdir, proj)
+    try:
+        for k, p in enumerate(todo, 1):
+            say = lambda s, k=k: progress(0.1 + 0.85 * (k - 1) / len(todo), desc=f"Cena {k} de {len(todo)}: {s}…")
+            image, motion = known[p["scene"]]
+            key = ugc.sign(image)
+            img, vid = folder / f"img_{key}.png", folder / f"vid_{key}.mp4"
+            if not img.exists():
+                recreate.make_image(image, info["width"], info["height"], img, say)
+            if kind == "video" and not vid.exists():
+                recreate.animate_image(img, motion, p["t_end"] - p["t_start"], vid, say)
+            proj["scenes"][str(p["id"])] = {"file": str(vid if kind == "video" else img), "scene": p["scene"]}
+            save(pdir, proj)
+            done += 1
+    except ugc.QuotaError as err:
+        tip = "" if ugc.account() else " Conecte sua conta grátis na aba Criar UGC para ter mais cota."
+        raise gr.Error(f"{err} Já fiz {done} de {len(todo)} cena(s) e guardei. Clique de novo quando a cota voltar, ou gere o vídeo agora: "
+                       f"as falas sem cena ficam com a imagem original.{tip}", duration=None)
+    except (ugc.UgcError, RuntimeError) as err:
+        raise gr.Error(str(err), duration=None)
+    return f"✅ {done} cena(s) prontas. Veja embaixo e clique em **3) Gerar vídeo**.", _rc_gallery(proj)
+
+
+def _rc_gallery(proj):
+    out = []
+    for p in proj["phrases"]:
+        f = _rc_scene(proj, p)
+        if f:
+            out.append((f, f"#{p['id']}"))
+    return out
+
+
+def _rc_edits(pdir, proj, hook: tuple[int, str] | None = None) -> list[dict]:
+    """Só as falas que mudam viram trechos; o resto do vídeo fica intacto."""
+    out, bank = [], proj["bank"]
+    ph = proj["phrases"]
+    for k, p in enumerate(ph):
+        pid, text, change, scene = p["id"], p["new_text"], p["change"], _rc_scene(proj, p)
+        if hook and k == 0:
+            pid, text, change = hook[0], hook[1], True
+        if not change and not scene:
+            continue
+        e = bank.setdefault(str(pid), {**{x: p[x] for x in ("w_start", "w_end", "old_text", "lead", "tail")}, "id": pid, "changes": [], "tts": None,
+                                       "seg": None, "new_duration": None, "seed": None})
+        t0, t1 = p["t_start"], p["t_end"]
+        nxt = ph[k + 1] if k + 1 < len(ph) else None
+        if nxt and 0 < nxt["t_start"] - t1 < 1 and (change and not text or scene and _rc_scene(proj, nxt)):
+            t1 = nxt["t_start"]          # não deixa um pedacinho solto da imagem antiga entre dois trechos
+        e.update(t_start=t0, t_end=t1, new_text=text if change else p["old_text"], mode="lipsync" if text or not change else "cortar", scene=scene)
+        if not change:                    # troca só a imagem: o som original continua
+            seg = Path(pdir) / "trechos" / f"original_{pid:02d}.wav"
+            seg.parent.mkdir(exist_ok=True)
+            x, sr = media.read_audio(Path(pdir) / "audio_original.wav")
+            assemble.save_wav(seg, x[int(t0 * sr):int(t1 * sr)], sr)
+            e.update(seg=str(seg), new_duration=round(t1 - t0, 3), locked=True, keep=True, made={"text": e["new_text"]}, seed=0, versions=[])
+        elif e.pop("keep", None):
+            e.update(seg=None, made=None, locked=False)
+        out.append(e)
+    return out
+
+
+def _rc_audios(pdir, table, voice_mode, voice_kind, voice_pick, voice_file, allowed, honest, url, engine_label, progress, hook=None):
+    proj = _rc_read(pdir, table)
+    if not allowed:
+        raise gr.Error("Marque que o vídeo é seu ou que você tem autorização de quem aparece.")
+    if not honest:
+        raise gr.Error("Marque que o que ficou no anúncio é verdade e pode ser provado.")
+    proj["edits"] = _rc_edits(pdir, proj, hook)
+    if not proj["edits"]:
+        raise gr.Error("Nada para mudar: marque “troca” em alguma fala ou coloque uma cena.")
+    save(pdir, proj)
+    notes = []
+    if any(e["mode"] != "cortar" and not e.get("keep") for e in proj["edits"]):
+        rows = [[e["id"], e["old_text"], e["new_text"] if e["mode"] != "cortar" else ""] for e in proj["edits"]]
+        proj, notes = _make_audios(pdir, rows, voice_mode, voice_kind, voice_pick, voice_file, allowed, url, engine_label, progress)
+    proj["bank"].update({str(e["id"]): e for e in proj["edits"]})
+    save(pdir, proj)
+    return proj, notes
+
+
+def _rc_new(proj):
+    return [(f"#{e['id']} — {e['new_text'][:70]}", e["id"]) for e in _spoken(proj) if not e.get("keep")]
+
+
+@one_at_a_time
+def step_rc_listen(pdir, table, voice_mode, voice_kind, voice_pick, voice_file, allowed, honest, url, engine_label, progress=gr.Progress()):
+    proj, notes = _rc_audios(pdir, table, voice_mode, voice_kind, voice_pick, voice_file, allowed, honest, url, engine_label, progress)
+    new = _rc_new(proj)
+    if not new:
+        raise gr.Error("Nenhuma fala nova para ouvir: as marcadas estão vazias e serão cortadas.")
+    msg = f"🎧 {len(new)} fala(s) nova(s) prontas, com **{_used_voice(proj)}**." + "".join(f"\n\n⚠️ {n}" for n in notes)
+    return msg, _join_audios(pdir, {"edits": [e for e in proj["edits"] if not e.get("keep")]}), gr.update(choices=new, value=new[0][1])
+
+
+@one_at_a_time
+def step_rc_again(pdir, eid, url, engine_label, progress=gr.Progress()):
+    """Outra leitura da mesma fala, com a mesma voz."""
+    proj = _rc_need(pdir)
+    e = next((e for e in proj["edits"] if e["id"] == eid), None)
+    if not e or e.get("keep"):
+        raise gr.Error("Primeiro clique em 2) Ouvir as falas novas.")
+    _speak_edits(pdir, proj, [e], url, engine_label, progress)
+    proj["bank"][str(eid)] = e
+    save(pdir, proj)
+    return e["seg"]
+
+
+def _rc_render(pdir, proj, caps, preset, progress) -> Path:
+    info, folder = proj["info"], Path(pdir) / "cenas"
+    folder.mkdir(exist_ok=True)
+    clips = {}
+    for e in proj["edits"]:
+        if e["mode"] != "cortar" and e.get("scene"):
+            progress(0.42, desc=f"Encaixando a cena da fala {e['id']}…")
+            clips[str(e["id"])] = str(recreate.fit_clip(Path(e["scene"]), info["width"], info["height"], e["new_duration"], info["fps"],
+                                                        folder / f"pronta_{e['id']:03d}.mp4"))
+    proj["clips"], proj["captions"], proj["caption_style"] = clips, CAPS[caps], styles.custom(preset)
+    save(pdir, proj)
+    out, _, _ = step_assemble(pdir, edits_to_rows(proj["edits"]), False, progress)
+    return Path(out)
+
+
+def _rc_warn(proj) -> str:
+    keep = [p for p in proj["phrases"] if not p["change"] and (p.get("proof") or p.get("risk"))]
+    img = [p for p in proj["phrases"] if p.get("image_bad") and not (p["change"] and not p["new_text"]) and not _rc_scene(proj, p)]
+    out = ""
+    if img:
+        out = "\n\n🖼️ **Imagens que continuam no vídeo e podem limitar no YouTube:**\n" + "\n".join(
+            f"- #{p['id']} aos {fmt_t(p['t_start'])}: {p['image_bad']}" for p in img)
+    if not keep:
+        return out
+    return out + ("\n\n⚠️ **Ficaram no vídeo e podem reprovar ou precisam de prova:**\n" + "\n".join(f"- #{p['id']} {p['old_text']}" for p in keep))
+
+
+@one_at_a_time
+def step_rc_video(pdir, table, voice_mode, voice_kind, voice_pick, voice_file, caps, preset, allowed, honest, url, engine_label,
+                  progress=gr.Progress()):
+    proj, notes = _rc_audios(pdir, table, voice_mode, voice_kind, voice_pick, voice_file, allowed, honest, url, engine_label, progress)
+    try:
+        out = _rc_render(pdir, proj, caps, preset, progress)
+    except ugc.UgcError as err:
+        raise gr.Error(str(err))
+    ed = proj["edits"]
+    cut, new, cover = [sum(1 for e in ed if f(e)) for f in (lambda e: e["mode"] == "cortar", lambda e: e["mode"] != "cortar" and not e.get("keep"),
+                                                            lambda e: e["mode"] != "cortar" and e.get("scene"))]
+    msg = (f"✅ Pronto: {new} fala(s) trocada(s), {cut} cortada(s) e {cover} com cena nova. O resto do vídeo é o original. Salvo em:\n`{out}`"
+           + load(pdir).get("caption_note", ""))
+    bare = [e["id"] for e in ed if e["mode"] != "cortar" and not e.get("keep") and not e.get("scene")]
+    if bare:
+        msg += f"\n\n👄 Nas falas {bare} a pessoa aparece falando e a boca não acompanha o texto novo. Uma cena por cima resolve."
+    return str(out), [str(out)], msg + "".join(f"\n\n⚠️ {n}" for n in notes) + _rc_warn(proj)
+
+
+@one_at_a_time
+def step_rc_hooks(pdir, table, facts, level, progress=gr.Progress()):
+    proj = _rc_read(pdir, table)
+    try:
+        hs = recreate.hooks(proj["phrases"], proj["lang"], recreate.LEVELS[level], facts or proj.get("facts", ""), progress)
+    except (ReviewerError, OSError) as err:
+        raise gr.Error(f"A IA não funcionou: {err}")
+    if not hs:
+        raise gr.Error("A IA não achou ganchos sem promessa arriscada. Escreva os seus, um por linha.")
+    return "\n".join(hs)
+
+
+@one_at_a_time
+def step_rc_versions(pdir, table, hooks, voice_mode, voice_kind, voice_pick, voice_file, caps, preset, allowed, honest, url, engine_label,
+                     progress=gr.Progress()):
+    """Um vídeo por gancho: muda só a primeira fala."""
+    hs = [h.strip() for h in (hooks or "").splitlines() if h.strip()][:5]
+    if not hs:
+        raise gr.Error("Escreva pelo menos um gancho, um por linha.")
+    files, base = [], _rc_need(pdir)
+    final = Path(pdir) / f"{Path(pdir).name}_final.mp4"
+    saved = [(f, f.with_name("guardado_" + f.name)) for f in (final, final.with_suffix(".srt")) if f.exists()]
+    for f, g in saved:                 # a montagem usa o mesmo nome: o vídeo principal fica guardado
+        shutil.copy2(f, g)
+    for k, h in enumerate(hs, 1):
+        tick = lambda v, desc=None, k=k: progress((k - 1 + v) / len(hs), desc=f"Versão {k} de {len(hs)}: {desc or ''}")
+        proj, _ = _rc_audios(pdir, table, voice_mode, voice_kind, voice_pick, voice_file, allowed, honest, url, engine_label, tick, hook=(900 + k, h))
+        try:
+            out = _rc_render(pdir, proj, caps, preset, tick)
+        except ugc.UgcError as err:
+            raise gr.Error(str(err))
+        dest = Path(pdir) / f"{Path(pdir).name}_gancho{k}.mp4"
+        shutil.copy2(out, dest)
+        files.append(str(dest))
+    for f, g in saved:
+        g.replace(f)
+    if not saved:
+        final.unlink(missing_ok=True)
+    proj = load(pdir)
+    proj["edits"] = [proj["bank"].get(str(e["id"]), e) for e in base["edits"]]
+    save(pdir, proj)
+    risky = [h for h in hs if recreate.flags(h)]
+    msg = f"✅ {len(files)} versão(ões), iguais menos na abertura. Teste uma contra a outra. Salvas em:\n`{pdir}`"
+    if risky:
+        msg += "\n\n⚠️ Estes ganchos têm cara de promessa arriscada: " + " · ".join(risky)
+    return files[0], files, msg + _rc_warn(proj)
+
+
+def rc_projects():
+    out = []
+    for d in sorted(PROJECTS.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True):
+        try:
+            p = load(str(d))
+        except (OSError, ValueError):
+            continue
+        if p.get("recreate"):
+            out.append((d.name, str(d)))
+    return out
+
+
+def rc_open(pdir):
+    proj = _rc_need(pdir)
+    out = Path(pdir) / f"{Path(pdir).name}_final.mp4"
+    v = str(out) if out.exists() else None
+    return (pdir, _rc_rows(proj), "Projeto aberto. Continue de onde parou.", _rc_choices(proj), proj.get("facts", ""), _rc_gallery(proj), v,
+            [v] if v else None)
+
+
+def rc_voice_options(pdir, voice_mode, voice_kind):
+    """Lista as vozes nativas do idioma do anúncio."""
+    lang = load(pdir)["lang"] if pdir else None
+    vs = [(voice_name(v, lang), v) for v in catalog(lang, KINDS[voice_kind])] if lang and voice_kind in KINDS and voice_mode != V_CLONE else []
+    return gr.update(choices=[("Automática (tom mais próximo do original)", AUTO_VOICE), *vs], value=AUTO_VOICE, visible=voice_mode != V_CLONE)
+
+
 def open_projects_folder():
     try:
         os.startfile(str(PROJECTS))  # type: ignore[attr-defined]
@@ -1560,6 +2014,84 @@ with gr.Blocks(title="Rygen") as demo:
                     ug_list = gr.Dropdown(ugc_projects(), value=None, label="Projetos UGC")
                     btn_ug_open = gr.Button("Abrir")
 
+    with gr.Tab("♻️ Recriar anúncio"):
+        gr.Markdown("Envie um anúncio. O Rygen marca as **falas agressivas** e troca só elas por versões **fortes e verdadeiras**. O resto do vídeo "
+                    "fica como está. Para ficar forte sem promessa falsa, a IA vende em cima dos **fatos** que você escrever.")
+        rc_dir = gr.State(None)
+        with gr.Row():
+            with gr.Column():
+                rc_video = gr.File(label="Vídeo do anúncio", file_types=["video"])
+                rc_facts = gr.Textbox(label="O que é verdade sobre o produto", lines=5,
+                                      info="Só escreva o que você consegue provar. É daqui que sai a força da oferta.",
+                                      placeholder="Ex.: curso em vídeo com 12 aulas de 5 minutos; US$ 47 em pagamento único; acesso para sempre; "
+                                                  "bônus: guia em PDF; garantia de 30 dias com devolução do dinheiro.")
+                rc_level = gr.Radio(list(recreate.LEVELS), value=list(recreate.LEVELS)[0], label="Tom das falas novas")
+                rc_mood = gr.Dropdown(list(recreate.STYLES), value="Direto", label="Jeito de falar")
+                btn_rc_find = gr.Button("1) Achar o que é agressivo", variant="primary")
+            with gr.Column():
+                rc_status = gr.Markdown()
+                rc_out = gr.Video(label="Anúncio recriado", interactive=False, height=460)
+                rc_file = gr.File(label="Baixar", interactive=False, file_count="multiple")
+        gr.Markdown("**Como ler a tabela:** marque **troca** nas falas que vão mudar e edite a **fala nova** (vazia = a fala é cortada). Em **cena por "
+                    "cima**, descreva a imagem que cobre a fala (vazia = fica a imagem atual). Em **por quê**, 🖼️ é problema na imagem. "
+                    "O Rygen não lê o **texto escrito na imagem**, como “suaviza suas rugas”: confira você e cubra com uma cena.")
+        rc_table = gr.Dataframe(headers=RC_HEADERS, datatype=["number", "bool", "str", "str", "str", "str", "str"], interactive=True, wrap=True,
+                                label="Falas do anúncio", column_widths=["5%", "8%", "20%", "22%", "15%", "15%", "15%"])
+        with gr.Row():
+            with gr.Column():
+                rc_voice = gr.Radio([V_CLONE, V_TIMBRE, V_NATIVE], value=V_CLONE, label="Voz das falas novas",
+                                    info="Clonar combina mais com as falas que ficaram")
+                rc_kind = gr.Radio(list(KINDS), value=None, label="A pessoa do vídeo tem voz… (não precisa para clonar)")
+                rc_pick = gr.Dropdown([("Automática (tom mais próximo do original)", AUTO_VOICE)], value=AUTO_VOICE, label="Qual voz", visible=False)
+                with gr.Accordion("🎙️ Usar a voz de um áudio meu (opcional)", open=False):
+                    rc_vfile = gr.Audio(label="Áudio com a voz (6 a 30 segundos)", type="filepath", sources=["upload", "microphone"])
+                with gr.Row():
+                    rc_caps = gr.Radio(list(CAPS), value=CAPS0, label="Legendas")
+                    rc_style = gr.Dropdown(list(styles.PRESETS), value="Viral", label="Estilo da legenda")
+                rc_ok = gr.Checkbox(label="O vídeo é meu, ou quem aparece autorizou estas falas novas com a voz e a imagem")
+                rc_true = gr.Checkbox(label="O que ficou no anúncio é verdade e eu consigo provar")
+                with gr.Row():
+                    btn_rc_voice = gr.Button("2) Ouvir as falas novas", variant="primary")
+                    btn_rc_video = gr.Button("3) Gerar vídeo", variant="primary")
+                rc_audio = gr.Audio(label="Falas novas", type="filepath", interactive=False)
+                with gr.Row():
+                    rc_say = gr.Dropdown([], label="Não gostou de uma?", scale=3)
+                    btn_rc_again = gr.Button("🔁 Gerar de novo", scale=1)
+            with gr.Column():
+                with gr.Accordion("🎞️ Cenas por cima das falas trocadas", open=True):
+                    gr.Markdown("A cena esconde a boca, que não acompanha a fala nova, e tira do vídeo a imagem que reprova (**🖼️** na tabela). "
+                                "O texto da cena é o que o Rygen procura.")
+                    btn_rc_stock = gr.Button("🔎 Buscar cenas prontas para tudo (grátis)", variant="primary")
+                    rc_stock = gr.Markdown(rc_stock_status())
+                    with gr.Accordion("🔑 Conectar o Pixabay (uma vez só)", open=not stock.key()):
+                        gr.Markdown("1. Crie a conta grátis em [pixabay.com](https://pixabay.com/accounts/register/) e entre nela.\n2. Abra "
+                                    "[pixabay.com/api/docs](https://pixabay.com/api/docs/#api_search_videos). A chave aparece em verde, na linha **key**.\n"
+                                    "3. Cole aqui. Ela fica só neste PC.")
+                        rc_key = gr.Textbox(label="Chave do Pixabay", type="password")
+                        btn_rc_key = gr.Button("Conectar")
+                    gr.Markdown("Vídeos fornecidos por [Pixabay](https://pixabay.com). Não use a pessoa da cena como se fosse cliente ou recomendasse "
+                                "o produto.")
+                    gr.Markdown("**Ou crie com IA na nuvem** (usa a cota grátis do Hugging Face, conectada na aba **Criar UGC**):")
+                    rc_mode = gr.Radio(list(RC_KINDS), value=list(RC_KINDS)[0], label="Tipo de cena")
+                    btn_rc_scene = gr.Button("Criar as cenas da tabela")
+                    with gr.Row():
+                        rc_phrase = gr.Dropdown([], label="Fala")
+                        rc_own = gr.File(label="Sua foto ou vídeo", file_types=["image", "video"], height=110)
+                    btn_rc_other = gr.Button("🔁 Outra opção do Pixabay para esta fala")
+                    with gr.Row():
+                        btn_rc_own = gr.Button("Usar nesta fala")
+                        btn_rc_none = gr.Button("Voltar à imagem original")
+                    rc_gallery = gr.Gallery(label="Cenas prontas", columns=4, height="auto", interactive=False)
+                with gr.Accordion("🪝 Testar aberturas (ganchos)", open=True):
+                    gr.Markdown("Gera o mesmo anúncio com aberturas diferentes, para você testar qual prende mais.")
+                    rc_hooks = gr.Textbox(label="Ganchos, um por linha", lines=3)
+                    with gr.Row():
+                        btn_rc_hooks = gr.Button("Sugerir 3 ganchos")
+                        btn_rc_vers = gr.Button("Gerar um vídeo por gancho")
+                with gr.Accordion("📂 Continuar um anúncio que já comecei", open=False):
+                    rc_list = gr.Dropdown(rc_projects(), value=None, label="Anúncios")
+                    btn_rc_open = gr.Button("Abrir")
+
     with gr.Tab("1 · Transcrever"):
         with gr.Row():
             with gr.Column():
@@ -1674,7 +2206,7 @@ with gr.Blocks(title="Rygen") as demo:
                                           edited_box, table, ref_t0, ref_t1, ref_text, pick, au_all, au_phrase, au_src])
     for c in (tr_lang, tr_voice, tr_kind):
         c.change(voice_options, [tr_lang, tr_voice, tr_kind], [tr_pick, tr_sample], show_progress="hidden")
-    tr_pick.input(play_sample, tr_pick, tr_sample, show_progress="hidden")
+    tr_pick.input(play_sample, [tr_pick, tr_lang], tr_sample, show_progress="hidden")
     phrase_out = [au_before, au_ver, au_now, au_text]
     btn_audio.click(step_check_choices, [tr_video, tr_lang, tr_voice, tr_kind, tr_ok, vb_url], None).success(
         step_make_audios, [pdir, tr_review, tr_voice, tr_kind, tr_pick, tr_vfile, tr_ok, vb_url, engine],
@@ -1712,13 +2244,33 @@ with gr.Blocks(title="Rygen") as demo:
     ug_lang.input(ugc_voices, ug_lang, [ug_voice, ug_sample], show_progress="hidden")
     for ev in (ug_text.input, ug_lang.input, ug_voice.input, ug_own.upload, ug_own.stop_recording, ug_own.clear):
         ev(lambda: (None, None), None, [ug_dir, ug_audio], show_progress="hidden")    # mudou a fala: a voz antiga não vale mais
-    ug_voice.input(play_sample, ug_voice, ug_sample, show_progress="hidden")
+    ug_voice.input(play_sample, [ug_voice, ug_lang], ug_sample, show_progress="hidden")
     btn_ug_voice.click(step_ugc_voice, [ug_text, ug_lang, ug_voice, ug_own, vb_url], [ug_dir, ug_audio, ug_status, ug_list])
     btn_ug_video.click(step_ugc_video, [ug_dir, ug_photo, ug_fmt, ug_quality, ug_caps, ug_cam, ug_ok], [ug_out, ug_file, ug_status])
     btn_ug_token.click(ugc_connect, ug_token, [ug_token, ug_acc])
     btn_ug_open.click(ugc_open, ug_list, [ug_dir, ug_text, ug_lang, ug_voice, ug_audio, ug_photo, ug_out, ug_file, ug_status])
     demo.load(ugc_account, None, ug_acc, show_progress="hidden")
     demo.load(lambda: gr.update(choices=ugc_projects()), None, ug_list, show_progress="hidden")
+    rc_v = [rc_voice, rc_kind, rc_pick, rc_vfile]
+    btn_rc_find.click(step_rc_analyse, [rc_video, rc_facts, rc_level, rc_mood, whisper_size], [rc_dir, rc_table, rc_status, rc_phrase, rc_list, rc_hooks]).success(
+        lambda: (None, None, None, [], gr.update(choices=[], value=None)), None, [rc_out, rc_file, rc_audio, rc_gallery, rc_say], show_progress="hidden")
+    for c in (rc_voice, rc_kind):
+        c.change(rc_voice_options, [rc_dir, rc_voice, rc_kind], rc_pick, show_progress="hidden")
+    btn_rc_voice.click(step_rc_listen, [rc_dir, rc_table, *rc_v, rc_ok, rc_true, vb_url, engine], [rc_status, rc_audio, rc_say])
+    btn_rc_again.click(step_rc_again, [rc_dir, rc_say, vb_url, engine], rc_audio)
+    btn_rc_video.click(step_rc_video, [rc_dir, rc_table, *rc_v, rc_caps, rc_style, rc_ok, rc_true, vb_url, engine], [rc_out, rc_file, rc_status])
+    btn_rc_stock.click(step_rc_stock, [rc_dir, rc_table], [rc_status, rc_gallery])
+    btn_rc_other.click(step_rc_stock_other, [rc_dir, rc_table, rc_phrase], [rc_status, rc_gallery])
+    btn_rc_key.click(rc_stock_connect, rc_key, [rc_key, rc_stock])
+    btn_rc_scene.click(step_rc_scenes, [rc_dir, rc_table, rc_mode], [rc_status, rc_gallery])
+    show_scenes = lambda d: _rc_gallery(load(d)) if d else []
+    btn_rc_own.click(step_rc_own_scene, [rc_dir, rc_table, rc_phrase, rc_own], [rc_status, rc_table, rc_own]).success(show_scenes, rc_dir, rc_gallery)
+    btn_rc_none.click(lambda d, t, p: step_rc_own_scene(d, t, p, None, True), [rc_dir, rc_table, rc_phrase], [rc_status, rc_table, rc_own]).success(
+        show_scenes, rc_dir, rc_gallery)
+    btn_rc_hooks.click(step_rc_hooks, [rc_dir, rc_table, rc_facts, rc_level], rc_hooks)
+    btn_rc_vers.click(step_rc_versions, [rc_dir, rc_table, rc_hooks, *rc_v, rc_caps, rc_style, rc_ok, rc_true, vb_url, engine], [rc_out, rc_file, rc_status])
+    btn_rc_open.click(rc_open, rc_list, [rc_dir, rc_table, rc_status, rc_phrase, rc_facts, rc_gallery, rc_out, rc_file])
+    demo.load(lambda: gr.update(choices=rc_projects()), None, rc_list, show_progress="hidden")
 
 
 if __name__ == "__main__":
