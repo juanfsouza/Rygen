@@ -5,6 +5,8 @@ import gc
 import re
 from dataclasses import asdict, dataclass
 
+from . import power
+
 _MODEL_CACHE: dict[str, object] = {}
 
 
@@ -21,7 +23,7 @@ def load_model(size: str = "small"):
 
     if size not in _MODEL_CACHE:
         # int8 na CPU: rápido o bastante numa máquina comum, não precisa de GPU NVIDIA
-        _MODEL_CACHE[size] = WhisperModel(size, device="cpu", compute_type="int8")
+        _MODEL_CACHE[size] = WhisperModel(size, device="cpu", compute_type="int8", cpu_threads=power.threads())
     return _MODEL_CACHE[size]
 
 
@@ -66,14 +68,14 @@ def detect_language(wav_path: str, size: str = "small") -> str:
     return max(best, key=lambda b: (votes[b], score[b]))
 
 
-def transcribe(wav_path: str, size: str = "small", language: str = "pt", progress=None) -> list[Word]:
+def transcribe(wav_path: str, size: str = "small", language: str = "pt", progress=None, beam: int = 5) -> list[Word]:
     model = load_model(size)
     segments, info = model.transcribe(
         wav_path,
         language=language,
         word_timestamps=True,
         vad_filter=False,  # manter pausas reais: são elas que definem onde cortar
-        beam_size=5,
+        beam_size=beam,
         condition_on_previous_text=False,
     )
     words: list[Word] = []

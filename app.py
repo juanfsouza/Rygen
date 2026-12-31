@@ -23,8 +23,9 @@ import webbrowser
 from pathlib import Path
 
 import gradio as gr
+import numpy as np
 
-from core import assemble, captions, media, recreate, stock, styles, ugc
+from core import assemble, captions, media, power, recreate, stock, styles, swap, ugc
 from core.edits import Edit, find_edits, pick_reference
 from core.transcribe import Word, detect_language, dicts_to_words, transcribe, unload_models, words_to_dicts
 from core.translate import (LANG_NAMES, LANGS, ai_prompt, ensure_voicebox, make_edits, parse_ai, reopen_voicebox,
@@ -157,13 +158,23 @@ def step_transcribe(video_file, whisper_size, video_lang=AUTO, progress=gr.Progr
     media.extract_audio(video, pdir / "audio_original.wav")          # estéreo 48 kHz, para a montagem
     media.to_wav(video, pdir / "audio_16k.wav", sr=16000, channels=1)  # para o Whisper
     progress(0.1, desc=f"Carregando Whisper ({whisper_size})… na 1ª vez ele baixa o modelo")
-    lang = LANGS.get(video_lang) or detect_language(str(pdir / "audio_16k.wav"), whisper_size)
+    memo = captions.CACHE / f"{captions.file_key(video)}_fala.json"       # o mesmo vídeo não é ouvido duas vezes
+    try:
+        known = json.loads(memo.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        known = {}
+    lang = LANGS.get(video_lang) or known.get("lang") or detect_language(str(pdir / "audio_16k.wav"), whisper_size)
     if avoid and lang == avoid:
         gr.Warning(f"Esse vídeo já é falado em {LANG_NAMES[lang]}. Vou manter o texto e só refazer a fala com pronúncia nativa. "
                    "Se escolheu o idioma errado, recarregue a página e troque em “Traduzir para”.", duration=30)
-    words = transcribe(str(pdir / "audio_16k.wav"), whisper_size, lang, progress=progress)
+    said = f"{whisper_size}-{lang}"
+    words = dicts_to_words(known[said]) if said in known else transcribe(str(pdir / "audio_16k.wav"), whisper_size, lang, progress=progress)
     if not words:
         raise gr.Error("Não encontrei fala nesse vídeo.")
+    if said not in known:
+        memo.parent.mkdir(parents=True, exist_ok=True)
+        auto = {} if LANGS.get(video_lang) else {"lang": lang}
+        memo.write_text(json.dumps({**known, **auto, said: words_to_dicts(words)}, ensure_ascii=False), encoding="utf-8")
     text = " ".join(w.text for w in words)
     proj = {
         "video": video.name,
@@ -280,7 +291,7 @@ def _speak(pdir, proj, e, vb, profile_id, engine_label, seed) -> Path:
 def _finish_edit(pdir, proj, e, tts, room, seed, gain_db):
     if proj.get("target_lang"):
         _fit_to_slot(tts, e)
-    orig, sr = media.read_audio(Path(pdir) / "audio_original.wav")
+    orig, sr = media.read_audio(Path(pdir) / "audio_original.wav", keep=True)
     seg = assemble.build_new_segment(tts, orig, sr, e["t_start"], e["t_end"], e["lead"], e["tail"],
                                      add_room_tone=room, gain_db_extra=float(gain_db))
     seg_path = Path(pdir) / "trechos" / f"edit_{e['id']:02d}.wav"
@@ -512,8 +523,7 @@ def step_assemble(pdir, table, quick, progress=gr.Progress()):
     capt = proj.get("captions") if proj.get("target_lang") else None
     raw = tmp / "sem_legenda.mp4" if capt else out
     if proj.get("target_lang"):
-        assemble.assemble_video_by_parts(video, info, pieces, clips, wav, raw, tmp, crf=26 if quick else (14 if capt else 18),
-                                         progress=progress)
+        assemble.assemble_video_by_parts(video, info, pieces, clips, wav, raw, tmp, crf=26 if quick else 18, progress=progress, passing=bool(capt))
     else:
         assemble.assemble_video(video, info, pieces, clips, wav, out, crf=26 if quick else 18)
     proj["raw_sign"] = _raw_sign(proj) if capt and not quick else None
@@ -578,7 +588,7 @@ def _save_report(pdir, edits) -> None:
 
 
 @one_at_a_time
-def step_translate_text(video_file, target_label, voice_kind, whisper_size, progress=gr.Progress()):
+def step_translate_text(video_file, target_label, voice_kind, whisper_size, caps=None, progress=gr.Progress()):
     """1ª parte: transcreve e traduz, para a pessoa revisar antes da voz."""
     if not video_file:
         raise gr.Error("Escolha o vídeo.")
@@ -592,7 +602,8 @@ def step_translate_text(video_file, target_label, voice_kind, whisper_size, prog
         raise gr.Error(f"O idioma do vídeo ({proj['lang']}) não é suportado.")
     words = dicts_to_words(proj["words"])
     spans = split_sentences(words)
-    unload_models()
+    if CAPS.get(caps) == "cobrir":       # lê as legendas antigas por trás, enquanto a IA traduz e a voz é feita
+        captions.start_scan(Path(pdir) / proj["video"], media.VideoInfo(**proj["info"]))
     olds = [" ".join(w.text for w in words[a:b]) for a, b in spans]
     proj["edits"] = make_edits(words, spans, olds, proj["info"]["duration"])
     if not proj["edits"]:
@@ -603,6 +614,7 @@ def step_translate_text(video_file, target_label, voice_kind, whisper_size, prog
                              {"Feminina": "woman", "Masculina": "man"}.get(voice_kind, ""))
     except (ReviewerError, OSError) as err:   # sem a IA revisora, usa o tradutor simples
         note = f"\n\n⚠️ A IA revisora não funcionou ({err}). Usei o tradutor simples, que erra mais: revise com atenção."
+        unload_models()
         if not same:
             progress(0.1, desc="Usando o tradutor simples… na 1ª vez ele baixa ~3 GB")
         try:
@@ -1863,6 +1875,188 @@ def rc_voice_options(pdir, voice_mode, voice_kind):
     return gr.update(choices=[("Automática (tom mais próximo do original)", AUTO_VOICE), *vs], value=AUTO_VOICE, visible=voice_mode != V_CLONE)
 
 
+# ------------------------------------------------------------------ trocar pessoa
+
+SW_STOCK, SW_OWN, SW_BLUR = "Cenas prontas do Pixabay (grátis)", "Minhas fotos ou vídeos", "Só desfocar o rosto"
+SW_HEADERS = ["#", "troca", "início", "fim", "buscar no Pixabay"]
+SW_IDEAS = ["mãos creme", "banheiro manhã", "água torneira", "flores janela", "toalha spa", "chá mesa", "espelho luz", "plantas casa", "velas relaxar"]
+SW_BLOCK = 2.6          # s: cenas curtas vizinhas viram uma só, para não piscar
+
+
+def _sw_need(pdir) -> dict:
+    if not pdir or not (Path(pdir) / "project.json").exists() or not load(pdir).get("swap"):
+        raise gr.Error("Primeiro clique em 1) Achar as pessoas.")
+    return load(pdir)
+
+
+SW_BOOK = PROJECTS / "_pessoas"          # lista de quem nunca pode aparecer; só neste PC
+
+
+@one_at_a_time
+def step_sw_find(video_file, photos, progress=gr.Progress()):
+    """Acha todas as pessoas do vídeo. Já marca quem está na lista ou nas fotos enviadas."""
+    if not video_file:
+        raise gr.Error("Envie o vídeo.")
+    src = Path(video_file)
+    pdir = PROJECTS / f"pessoa_{re.sub(r'[^A-Za-z0-9_-]+', '_', src.stem)[:40]}_{time.strftime('%Y%m%d-%H%M%S')}"
+    (pdir / "cenas").mkdir(parents=True)
+    video = pdir / f"original{src.suffix.lower()}"
+    shutil.copy2(src, video)
+    refs = [str(shutil.copy2(p, pdir / f"foto_{k}{Path(p).suffix.lower()}")) for k, p in enumerate([p for p in photos or [] if p], 1)]
+    info = media.probe(video)
+    try:
+        book = swap.known(SW_BOOK)
+        if refs:
+            book.append({"name": "sua foto", "vec": swap._refs(*swap._models(), [Path(r) for r in refs])})
+        faces = swap.read_faces(video, info, pdir / "cenas", progress)
+        folks = swap.people(faces, pdir / "cenas")
+    except (swap.SwapError, ugc.UgcError) as err:
+        raise gr.Error(str(err))
+    for p in folks:
+        p["name"] = swap.who(faces, p, book)
+    proj = {"swap": True, "video": video.name, "info": info.__dict__, "refs": refs, "people": folks, "stock_used": []}
+    save(pdir, proj)
+    if not folks and not refs:
+        raise gr.Error("Não achei nenhum rosto nesse vídeo.")
+    on = [p["id"] for p in folks if p["name"]]
+    rows, gallery, msg = _sw_pick(str(pdir), on)
+    lead = f"👥 Achei **{len(folks)} pessoa(s)**. "
+    if on:
+        lead += "Já marquei " + ", ".join(f"a {p['id']} ({p['name']})" for p in folks if p["name"]) + ". "
+    lead += "Marque embaixo quem tem que sair." if not on else "Confira e marque mais alguém, se precisar."
+    choices = [(f"Pessoa {p['id']} · {len(p['shots'])} cena(s)" + (f" · {p['name']}" if p["name"] else ""), p["id"]) for p in folks]
+    return (str(pdir), [(p["photos"][0], f"Pessoa {p['id']}") for p in folks], gr.update(choices=choices, value=on), rows, gallery,
+            lead + ("\n\n" + msg if on or refs else ""), None, None)
+
+
+def _sw_pick(pdir, ids):
+    """Marca as cenas das pessoas escolhidas (e das fotos enviadas)."""
+    proj = load(pdir)
+    info, folder = media.VideoInfo(**proj["info"]), Path(pdir) / "cenas"
+    mine = [p for p in proj["people"] if p["id"] in (ids or [])]
+    try:
+        refs = swap._refs(*swap._models(), [Path(r) for r in proj["refs"]]) if proj["refs"] else None
+    except (swap.SwapError, ugc.UgcError) as err:
+        raise gr.Error(str(err))
+    scenes = swap.decide(swap.load_faces(folder), info, folder, refs, {i for p in mine for i in p["faces"]})
+    proj.update(shots=scenes, picked=[p["id"] for p in mine])
+    save(pdir, proj)
+    found = [s for s in scenes if s["found"]]
+    idea = iter(SW_IDEAS * (len(scenes) // len(SW_IDEAS) + 1))
+    rows = [[s["id"], s["found"], fmt_t(s["f0"] / info.fps), fmt_t(s["f1"] / info.fps), next(idea)] for s in scenes]
+    secs = sum(s["f1"] - s["f0"] for s in found) / info.fps
+    msg = (f"🔴 **{len(found)} de {len(scenes)} cenas** vão ser trocadas ({secs:.0f} s). Confira nas imagens e ajuste **troca** se precisar."
+           if found else "Ninguém marcado ainda: o vídeo fica como está.")
+    return rows, [(s["thumb"], f"{'🔴 ' if s['found'] else ''}#{s['id']}") for s in scenes], msg
+
+
+def step_sw_pick(pdir, ids):
+    _sw_need(pdir)
+    return _sw_pick(pdir, ids)
+
+
+def step_sw_remember(pdir, ids, name):
+    proj = _sw_need(pdir)
+    mine = [p for p in proj["people"] if p["id"] in (ids or [])]
+    if len(mine) != 1:
+        raise gr.Error("Marque só uma pessoa para guardar.")
+    if not (name or "").strip():
+        raise gr.Error("Escreva um nome, para você saber quem é na lista.")
+    try:
+        swap.remember(swap.vectors(swap.load_faces(Path(pdir) / "cenas"), mine, 12), name.strip()[:60], SW_BOOK)
+    except (swap.SwapError, ugc.UgcError) as err:
+        raise gr.Error(str(err))
+    return "", sw_book(), f"⭐ Guardei **{name.strip()}**. Nos próximos vídeos ele já vem marcado para sair."
+
+
+def sw_book():
+    return gr.update(choices=[(k["name"], str(k["file"])) for k in swap.known(SW_BOOK)], value=[])
+
+
+def step_sw_forget(files):
+    for f in files or []:
+        f = Path(f)
+        if f.parent.resolve() == SW_BOOK.resolve():
+            f.unlink(missing_ok=True)
+    return sw_book()
+
+
+def _sw_blocks(proj, table, join=True) -> list[dict]:
+    """Só as cenas marcadas. Vizinhas curtas são juntadas."""
+    rows = table.values.tolist() if hasattr(table, "values") else (table or [])
+    on = {int(r[0]): str(r[4] or "").strip() for r in rows if r and str(r[1]).lower() in ("true", "1", "1.0")}
+    fps, out = proj["info"]["fps"], []
+    for s in proj["shots"]:
+        if s["id"] not in on:
+            continue
+        last = out[-1] if out else None
+        if join and last and s["f0"] - last["f1"] <= 1 and last["f1"] - last["f0"] < SW_BLOCK * fps:
+            last["f1"] = s["f1"]
+        else:
+            out.append({"id": s["id"], "f0": s["f0"], "f1": s["f1"], "query": on[s["id"]]})
+    return out
+
+
+@one_at_a_time
+def step_sw_video(pdir, table, how, query, own, progress=gr.Progress()):
+    proj = _sw_need(pdir)
+    info, folder, video = media.VideoInfo(**proj["info"]), Path(pdir) / "cenas", Path(pdir) / proj["video"]
+    items = _sw_blocks(proj, table, how != SW_BLUR)
+    if not items:
+        raise gr.Error("Marque “troca” em pelo menos uma cena.")
+    if how == SW_OWN:
+        own = [f for f in (own or []) if f]
+        if not own:
+            raise gr.Error("Envie as fotos ou vídeos que vão entrar no lugar.")
+        for k, i in enumerate(items):
+            i.update(how="cobrir", file=own[k % len(own)])
+    elif how == SW_BLUR:
+        for i in items:
+            i["how"] = "desfocar"
+    else:
+        if not stock.key():
+            raise gr.Error("Conecte a chave grátis do Pixabay, aqui ao lado.")
+        used = set(proj["stock_used"])          # gerar de novo traz outras cenas
+        try:
+            for k, i in enumerate(items):
+                q = (query or "").strip() or i["query"] or SW_IDEAS[k % len(SW_IDEAS)]
+                progress(0.3 * k / len(items), desc=f"Buscando a cena {k + 1} de {len(items)}: {q}")
+                secs, ratio = (i["f1"] - i["f0"]) / info.fps, info.width / max(info.height, 1)
+                v = stock.pick(stock.search(q, ratio, "pt"), secs, used) or stock.pick(stock.search(SW_IDEAS[k % len(SW_IDEAS)], ratio, "pt"), secs, used)
+                if not v:
+                    raise gr.Error(f"Acabaram as cenas para “{q}”. Escreva outra busca.")
+                used.add(v["id"])
+                f = folder / f"pixabay_{v['id']}.mp4"
+                i.update(how="cobrir", file=str(f if f.exists() else stock.download(v, info.height, f)))
+        except stock.StockError as err:
+            raise gr.Error(str(err))
+        proj["stock_used"] = sorted(used)
+        save(pdir, proj)
+    out = Path(pdir) / f"{Path(pdir).name}_final.mp4"
+    try:
+        faces = swap.load_faces(folder)
+        refs = swap.vectors(faces, [p for p in proj["people"] if p["id"] in proj["picked"]])
+        if proj["refs"]:
+            refs = np.concatenate([refs, swap._refs(*swap._models(), [Path(r) for r in proj["refs"]])])
+        if how == SW_BLUR and not len(refs):
+            raise gr.Error("Para desfocar, marque a pessoa em “Quem tem que sair?”.")
+        swap.render(video, info, items, refs, out, folder, progress)
+    except (swap.SwapError, ugc.UgcError, RuntimeError) as err:
+        raise gr.Error(str(err), duration=None)
+    msg = (f"✅ Pronto: {len(items)} trecho(s) trocado(s), {sum(i['f1'] - i['f0'] for i in items) / info.fps:.0f} s no total. O som é o original. "
+           f"Salvo em:\n`{out}`")
+    if how == SW_STOCK:
+        msg += "\n\n🔁 Não gostou das cenas? Clique em gerar de novo: ele traz outras."
+    return str(out), str(out), msg + "\n\n👂 A pessoa saiu da imagem, mas a fala continua. Confira se o texto ainda fala dela."
+
+
+def sw_to_translate(f):
+    if not f:
+        raise gr.Error("Gere o vídeo primeiro.")
+    gr.Info("Pronto. Abra a aba 🌍 Traduzir vídeo.")
+    return f
+
+
 def open_projects_folder():
     try:
         os.startfile(str(PROJECTS))  # type: ignore[attr-defined]
@@ -1886,6 +2080,9 @@ with gr.Blocks(title="Rygen") as demo:
     gr.Markdown("# 🎙️ Rygen\nTraduza vídeos com voz parecida, sotaque nativo e legendas novas, corrija o que você falou errado ou crie vídeos UGC com uma foto.",
                 elem_id="titulo")
 
+    with gr.Accordion("⚡ Desempenho", open=False):
+        pw_mode = gr.Radio([power.FAST, power.LIGHT], value=power.mode(), show_label=False,
+                           info="Nos dois modos a qualidade é a mesma e o que você abrir passa na frente. O leve demora mais.")
     with gr.Tab("🌍 Traduzir vídeo"):
         with gr.Row():
             with gr.Column():
@@ -2092,6 +2289,49 @@ with gr.Blocks(title="Rygen") as demo:
                     rc_list = gr.Dropdown(rc_projects(), value=None, label="Anúncios")
                     btn_rc_open = gr.Button("Abrir")
 
+    with gr.Tab("🙈 Trocar pessoa"):
+        gr.Markdown("Envie o criativo: o Rygen acha **todas as pessoas** que aparecem e você marca quem tem que sair, como alguém famoso. Nas cenas dela entra "
+                    "outra coisa, e o som continua o mesmo. **Vai traduzir também? Troque a pessoa primeiro**, no vídeo original, e traduza o resultado: "
+                    "assim as legendas novas ficam por cima das cenas novas.")
+        sw_dir = gr.State(None)
+        with gr.Row():
+            with gr.Column():
+                sw_video = gr.File(label="Vídeo", file_types=["video"])
+                btn_sw_find = gr.Button("1) Achar as pessoas", variant="primary")
+                sw_faces = gr.Gallery(label="Pessoas do vídeo", columns=4, height="auto", interactive=False)
+                sw_pick = gr.CheckboxGroup([], label="2) Quem tem que sair?", info="A mesma pessoa pode aparecer duas vezes, por causa do ângulo: marque as duas")
+                with gr.Accordion("⭐ Lista de quem nunca pode aparecer", open=False):
+                    gr.Markdown("Marque uma pessoa acima, dê um nome e guarde. Nos próximos vídeos ela já vem marcada sozinha. Fica só neste PC.")
+                    with gr.Row():
+                        sw_name = gr.Textbox(label="Nome", scale=3)
+                        btn_sw_keep = gr.Button("Guardar", scale=1)
+                    sw_list = gr.CheckboxGroup([(k["name"], str(k["file"])) for k in swap.known(SW_BOOK)], label="Guardadas")
+                    btn_sw_forget = gr.Button("Apagar as marcadas da lista")
+                with gr.Accordion("📷 Já tenho uma foto da pessoa (opcional)", open=False):
+                    sw_photos = gr.File(label="Envie antes de clicar em 1). Duas ou três fotos acertam mais", file_types=["image"], file_count="multiple")
+                sw_how = gr.Radio([SW_STOCK, SW_OWN, SW_BLUR], value=SW_STOCK, label="O que colocar no lugar")
+                sw_query = gr.Textbox(label="Buscar a mesma coisa para todas as cenas (opcional)", placeholder="Ex.: spa · creme mãos · natureza",
+                                      info="Vazio = usa a busca de cada linha da tabela")
+                sw_own = gr.File(label="Suas fotos ou vídeos (entram na ordem e repetem se faltar)", file_types=["image", "video"],
+                                 file_count="multiple", visible=False)
+                with gr.Accordion("🔑 Conectar o Pixabay (uma vez só)", open=not stock.key()):
+                    gr.Markdown("Entre na sua conta em [pixabay.com](https://pixabay.com), abra [pixabay.com/api/docs](https://pixabay.com/api/docs/) e copie a "
+                                "chave. Se já conectou na aba **Recriar anúncio**, não precisa repetir.")
+                    sw_key = gr.Textbox(label="Chave do Pixabay", type="password")
+                    btn_sw_key = gr.Button("Conectar")
+                    sw_stock = gr.Markdown(rc_stock_status())
+                btn_sw_video = gr.Button("3) Gerar vídeo sem a pessoa", variant="primary")
+            with gr.Column():
+                sw_status = gr.Markdown()
+                sw_out = gr.Video(label="Vídeo pronto", interactive=False, height=460)
+                sw_file = gr.File(label="Baixar", interactive=False)
+                btn_sw_tr = gr.Button("🌍 Mandar para a aba Traduzir vídeo")
+        sw_table = gr.Dataframe(headers=SW_HEADERS, datatype=["number", "bool", "str", "str", "str"], interactive=True,
+                                label="Cenas do vídeo")
+        sw_gallery = gr.Gallery(label="Cenas (🔴 = a pessoa aparece)", columns=8, height="auto", interactive=False)
+        gr.Markdown("Vídeos fornecidos por [Pixabay](https://pixabay.com). A pessoa que entrar no lugar não pode ser apresentada como cliente, nem como o "
+                    "“antes e depois” do produto. As fotos ficam só neste PC.")
+
     with gr.Tab("1 · Transcrever"):
         with gr.Row():
             with gr.Column():
@@ -2190,7 +2430,7 @@ with gr.Blocks(title="Rygen") as demo:
     video_out = [tr_out, tr_file, tr_status, edited_box, table, ref_t0, ref_t1, ref_text, ref_audio, pick,
                  au_all, au_phrase, au_src]
     shown = [tr_out, tr_file, tr_status]
-    btn_text.click(step_translate_text, [tr_video, tr_lang, tr_kind, whisper_size], text_out)
+    btn_text.click(step_translate_text, [tr_video, tr_lang, tr_kind, whisper_size, tr_caps], text_out)
     st_ctrl = [st_font, st_color, st_active, st_size, st_upper, st_words, st_pos]
     pv_in, pv_out = [tr_video, tr_lang, tr_caps, st_preset, *st_ctrl], [st_preview, cap_style]
     quiet = {"show_progress": "hidden", "trigger_mode": "always_last"}
@@ -2224,7 +2464,7 @@ with gr.Blocks(title="Rygen") as demo:
         clear_result, None, shown).success(step_make_video, video_in_, video_out)
     btn_all.click(step_check_choices, [tr_video, tr_lang, tr_voice, tr_kind, tr_ok, vb_url], None).success(
         clear_result, None, shown).success(
-        step_translate_text, [tr_video, tr_lang, tr_kind, whisper_size], text_out).success(
+        step_translate_text, [tr_video, tr_lang, tr_kind, whisper_size, tr_caps], text_out).success(
         step_make_video, video_in_, video_out)
     btn_tr.click(step_transcribe, [video_in, whisper_size, video_lang], [pdir, original_box, edited_box, status1])
     btn_find.click(step_find_edits, [pdir, edited_box, pause],
@@ -2271,8 +2511,20 @@ with gr.Blocks(title="Rygen") as demo:
     btn_rc_vers.click(step_rc_versions, [rc_dir, rc_table, rc_hooks, *rc_v, rc_caps, rc_style, rc_ok, rc_true, vb_url, engine], [rc_out, rc_file, rc_status])
     btn_rc_open.click(rc_open, rc_list, [rc_dir, rc_table, rc_status, rc_phrase, rc_facts, rc_gallery, rc_out, rc_file])
     demo.load(lambda: gr.update(choices=rc_projects()), None, rc_list, show_progress="hidden")
+    btn_sw_find.click(step_sw_find, [sw_video, sw_photos], [sw_dir, sw_faces, sw_pick, sw_table, sw_gallery, sw_status, sw_out, sw_file])
+    sw_pick.input(step_sw_pick, [sw_dir, sw_pick], [sw_table, sw_gallery, sw_status], show_progress="hidden")
+    btn_sw_keep.click(step_sw_remember, [sw_dir, sw_pick, sw_name], [sw_name, sw_list, sw_status])
+    btn_sw_forget.click(step_sw_forget, sw_list, sw_list)
+    demo.load(sw_book, None, sw_list, show_progress="hidden")
+    sw_how.change(lambda h: (gr.update(visible=h == SW_OWN), gr.update(visible=h == SW_STOCK)), sw_how, [sw_own, sw_query], show_progress="hidden")
+    btn_sw_key.click(rc_stock_connect, sw_key, [sw_key, sw_stock])
+    btn_sw_video.click(step_sw_video, [sw_dir, sw_table, sw_how, sw_query, sw_own], [sw_out, sw_file, sw_status])
+    btn_sw_tr.click(sw_to_translate, sw_file, tr_video)
+    pw_mode.change(power.set_mode, pw_mode, None, show_progress="hidden")
+    demo.load(power.mode, None, pw_mode, show_progress="hidden")
 
 
 if __name__ == "__main__":
     start_log()
+    power.apply()
     demo.queue().launch(inbrowser=True, server_name="127.0.0.1", allowed_paths=[str(APP_DIR)], css=CSS)

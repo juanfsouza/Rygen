@@ -57,30 +57,49 @@ def trim_silence(x: np.ndarray, sr: int, thresh_db: float = -42, keep: float = 0
     return x[a:b]
 
 
-def room_tone(orig: np.ndarray, sr: int, length: int, seconds: float = 0.6) -> np.ndarray:
-    """Pega o trecho mais silencioso (sem ser silêncio digital) e repete em loop com crossfade."""
-    win = int(sr * seconds)
+_quiet: dict = {}
+
+
+def _find_quiet(mono, orig, sr, win, sub):
+    """(posição, nível) do trecho mais parado, ou None se o vídeo tem som o tempo todo."""
+    voice, best, best_r = speech_rms(orig, sr), None, 1e9
+    for i in range(0, len(mono) - win, win // 4):
+        parts = [_rms(mono[k : k + sub]) for k in range(i, i + win - sub + 1, sub)]
+        r = float(np.mean(parts))
+        if min(parts) > 1e-5 and max(parts) < 2.5 * min(parts) and r < best_r:
+            best, best_r = i, r
+    if best is None or best_r > voice * 10 ** (-32 / 20):
+        return None
+    return best, best_r
+
+
+def room_tone(orig: np.ndarray, sr: int, length: int, seconds: float = 0.25) -> np.ndarray:
+    """Ruído de sala parecido com o do vídeo, sem repetir nada que dê para reconhecer.
+
+    Só entra se o vídeo tiver um trecho realmente parado. Num vídeo com fala ou música do começo ao fim, o
+    "trecho mais quieto" é um pedaço de sílaba, e repeti-lo faz um tique no vídeo inteiro: aí fica sem ruído."""
+    none = np.zeros((max(length, 0), orig.shape[1]), dtype=np.float32)
+    win, sub = int(sr * seconds), max(int(sr * 0.025), 1)
     mono = orig.mean(axis=1)
     if len(mono) < win * 2 or length <= 0:
-        return np.zeros((max(length, 0), orig.shape[1]), dtype=np.float32)
-    hop = win // 2
-    best, best_r = 0, 1e9
-    for i in range(0, len(mono) - win, hop):
-        r = _rms(mono[i : i + win])
-        if 1e-5 < r < best_r:
-            best, best_r = i, r
-    chunk = orig[best : best + win].copy()
-    xf = int(sr * 0.08)
-    ramp = np.linspace(0, 1, xf, dtype=np.float32)[:, None]
-    out = np.zeros((length + win, orig.shape[1]), dtype=np.float32)
-    pos = 0
-    while pos < length:
-        c = chunk.copy()
-        c[:xf] *= ramp
-        c[-xf:] *= ramp[::-1]
-        out[pos : pos + win] += c
-        pos += win - xf
-    return out[:length]
+        return none
+    key = (id(orig), len(orig))
+    if _quiet.get("key") != key:
+        _quiet.update(key=key, spot=_find_quiet(mono, orig, sr, win, sub), orig=orig)
+    if not _quiet["spot"]:
+        return none
+    best, best_r = _quiet["spot"]
+    # mesmo timbre do ruído, com fase sorteada: não vira laço
+    chunk = orig[best : best + win] * np.hanning(win)[:, None]
+    rng, n = np.random.default_rng(1), length + sr
+    f_out, f_in = np.fft.rfftfreq(n, 1 / sr), np.fft.rfftfreq(win, 1 / sr)
+    out = np.zeros((length, orig.shape[1]), dtype=np.float32)
+    phase = np.exp(2j * np.pi * rng.random(len(f_out)))
+    for c in range(orig.shape[1]):
+        mag = np.convolve(np.abs(np.fft.rfft(chunk[:, c])), np.ones(5) / 5, mode="same")
+        x = np.fft.irfft(np.interp(f_out, f_in, mag) * phase, n)[:length]
+        out[:, c] = x * (best_r / max(_rms(x), 1e-9))
+    return out
 
 
 def build_new_segment(
@@ -159,7 +178,7 @@ def retime_segment(video: str | Path, t0: float, t1: float, new_dur: float, fps:
         "-ss", f"{t0:.3f}", "-i", str(video), "-t", f"{t1 - t0:.3f}", "-an",
         "-vf", f"setpts={ratio:.6f}*(PTS-STARTPTS),fps={fps:.3f}",
         "-t", f"{new_dur:.3f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p", str(out),
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-pix_fmt", "yuv420p", str(out),     # passagem: rápido e sem perda visível
     ])
     return Path(out)
 
@@ -216,7 +235,7 @@ def speed_up(wav: str | Path, factor: float) -> None:
 
 
 def assemble_video_by_parts(video, info, pieces: list[Piece], clips: dict[int, Path], audio_wav, out,
-                            workdir: Path, crf: int = 18, progress=None) -> Path:
+                            workdir: Path, crf: int = 18, progress=None, passing: bool = False) -> Path:
     """Igual ao assemble_video, mas um pedaço por vez: aguenta vídeos longos com centenas de frases."""
     W, H, F = info.width or 1280, info.height or 720, info.fps or 25
     norm = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
@@ -233,7 +252,7 @@ def assemble_video_by_parts(video, info, pieces: list[Piece], clips: dict[int, P
         src = ["-ss", f"{p.t0:.4f}", "-i", str(video)] if p.kind == "orig" else ["-i", str(clips[p.edit_id])]
         name = f"parte_{k:04d}.mp4"
         media.run([*src, "-an", "-vf", f"setpts=PTS-STARTPTS,{norm}", "-frames:v", str(frames),
-                   "-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-video_track_timescale", "90000",
+                   "-c:v", "libx264", *(["-preset", "ultrafast", "-crf", "8"] if passing else ["-preset", "medium", "-crf", str(crf)]), "-video_track_timescale", "90000",
                    str(workdir / name)])
         names.append(name)
     lst = workdir / "partes.txt"

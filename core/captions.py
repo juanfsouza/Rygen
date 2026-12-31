@@ -5,17 +5,19 @@ Leitura do texto na imagem: RapidOCR (Apache 2.0). Fonte: Poppins (SIL Open Font
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import re
 import subprocess
+import threading
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from . import media, styles
+from . import media, power, styles
 from .transcribe import transcribe
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,7 +80,7 @@ def new_words(proj: dict, pieces, audio_16k: Path, lang: str) -> list[W]:
     """Palavras novas com tempo: estimadas pelo tamanho e ajustadas ouvindo o áudio gerado."""
     edits = {e["id"]: e for e in proj["edits"]}
     try:
-        heard = [] if lang in NO_SPACE else transcribe(str(audio_16k), "small", lang)
+        heard = [] if lang in NO_SPACE else transcribe(str(audio_16k), "small", lang, beam=1)     # o texto já é conhecido: só interessa o tempo
     except Exception:
         heard = []
     out: list[W] = []
@@ -160,30 +162,118 @@ def _frames(video: Path, info, fps: float | None = None):
         p.wait()
 
 
-def find_old(video: Path, info, spoken: list[W], progress=None) -> list[tuple[float, list]]:
-    """[(tempo, caixas)] só do texto que acompanha a fala; rótulos e outros textos ficam de fora."""
+CACHE = Path(__file__).resolve().parent.parent / "projetos" / "_cache"
+_scans: dict[str, "_Scan"] = {}
+
+
+def file_key(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        while part := f.read(1 << 22):
+            h.update(part)
+    return h.hexdigest()[:20]
+
+
+class _Scan:
+    """Lê os textos da imagem do vídeo original. Pode rodar por trás, enquanto a IA traduz e a voz é feita."""
+
+    def __init__(self, video: Path, info):
+        self.at, self.out, self.err = 0.0, None, None
+        self.t = threading.Thread(target=self._go, args=(video, info), daemon=True)
+        self.t.start()
+
+    def _go(self, video, info):
+        try:
+            self.out = _read_text(video, info, lambda v: setattr(self, "at", v))
+        except Exception as err:
+            self.err = err
+
+
+def start_scan(video: Path, info) -> str:
+    """Começa a leitura, se ainda não foi feita. Devolve a chave do vídeo."""
+    key = file_key(video)
+    if not (CACHE / f"{key}_texto.json").exists() and key not in _scans:
+        _scans[key] = _Scan(video, info)
+    return key
+
+
+def screen_text(video: Path, info, progress=None) -> list:
+    """[(tempo, caixas com texto)] do vídeo original. Guardado: traduzir o mesmo vídeo de novo não lê outra vez."""
+    key = start_scan(video, info)
+    f = CACHE / f"{key}_texto.json"
+    if scan := _scans.get(key):
+        while scan.t.is_alive():
+            if progress:
+                progress(min(scan.at, 1.0), desc=f"Procurando as legendas antigas… {min(int(100 * scan.at), 100)}%")
+            scan.t.join(0.7)
+        _scans.pop(key, None)
+        if scan.err:
+            raise scan.err
+        CACHE.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(scan.out), encoding="utf-8")
+    return [(t, [tuple(b) for b in bs]) for t, bs in json.loads(f.read_text(encoding="utf-8"))]
+
+
+def _read_text(video: Path, info, tell) -> list:
     import cv2
+    from concurrent.futures import ThreadPoolExecutor
     from rapidocr_onnxruntime import RapidOCR
 
-    ocr = RapidOCR()
-    raw, last, last_boxes = [], None, []
-    total = max(int(info.duration / STEP), 1)
-    for i, fr in enumerate(_frames(video, info, 1 / STEP)):
-        small = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (90, 160), interpolation=cv2.INTER_AREA).astype(np.int16)
-        if last is None or np.percentile(np.abs(small - last), 99.5) > 6:
-            k = min(1.0, 960 / max(fr.shape[:2]))
-            img = cv2.resize(fr, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else fr
-            res, _ = ocr(img, use_cls=False)
-            last_boxes = []
-            for b, txt, conf in res or []:
-                b = np.array(b) / k
-                if float(conf) > 0.5 and _norm(txt):
-                    last_boxes.append((*b.min(0), *b.max(0), _norm(txt)))
-            last = small
-        raw.append((i * STEP, last_boxes))
-        if progress and i % 10 == 0:
-            progress(min(i / total, 1.0), desc=f"Procurando as legendas antigas… {min(100 * i // total, 100)}%")
+    n = max(min(power.cores() // 3, 5), 1)
+    each, own = max(power.cores() // n, 1), threading.local()
 
+    def read(fr):
+        if not hasattr(own, "ocr"):
+            own.ocr = RapidOCR(intra_op_num_threads=each, inter_op_num_threads=1)
+        k = min(1.0, 960 / max(fr.shape[:2]))
+        img = cv2.resize(fr, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else fr
+        # primeiro só acha onde há texto; lê apenas o que tem tamanho de legenda (rótulo miúdo de pôster ou produto não interessa)
+        found, _ = own.ocr(img, use_cls=False, use_rec=False)
+        spots = [np.array(b, np.float32) for b in found or []]
+        spots = [b for b in spots if np.ptp(b[:, 1]) >= img.shape[0] * 0.016]
+        if not spots:
+            return []
+        read_, _ = own.ocr.text_rec(own.ocr.get_crop_img_list(img, spots))
+        out = []
+        for b, (txt, conf) in zip(spots, read_):
+            b = b / k
+            if float(conf) > 0.5 and _norm(txt):
+                out.append([*map(float, b.min(0)), *map(float, b.max(0)), _norm(txt)])
+        return out
+
+    raw, last, job, total = [], None, None, max(int(info.duration / STEP), 1)
+    with ThreadPoolExecutor(n) as pool:
+        for i, fr in enumerate(_frames(video, info, 1 / STEP)):
+            small = cv2.resize(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (90, 160), interpolation=cv2.INTER_AREA).astype(np.int16)
+            if last is None or np.percentile(np.abs(small - last), 99.5) > 6:
+                job, last = pool.submit(read, fr), small
+            raw.append((i * STEP, job))
+            if i >= 3 * n:                      # não acumula quadros na memória
+                raw[i - 3 * n][1].result()
+            tell(max(i - 3 * n, 0) / total)
+        return [[t, j.result()] for t, j in raw]
+
+
+def _on_new_clock(raw: list, proj: dict, pieces, total: float) -> list:
+    """Leva o que foi lido no vídeo original para o tempo do vídeo novo."""
+    edits, line, out, k = {e["id"]: e for e in proj["edits"]}, _timeline(pieces), [], 0
+    for i in range(max(int(np.ceil(total / STEP)), 1)):
+        t = i * STEP
+        while k + 1 < len(line) and t >= line[k][1] + line[k][2]:
+            k += 1
+        p, clock, d = line[k]
+        e = edits.get(p.edit_id) if p.kind == "new" else None
+        if e and e.get("scene"):                # cena nova por cima: não tem legenda antiga ali
+            out.append((t, []))
+            continue
+        a, b = (e["t_start"], e["t_end"]) if e else (p.t0, p.t1)
+        src = a + (t - clock) * (b - a) / max(d, 1e-3)
+        out.append((t, raw[min(max(int(round(src / STEP)), 0), len(raw) - 1)][1] if raw else []))
+    return out
+
+
+def find_old(raw: list, spoken: list[W]) -> list[tuple[float, list]]:
+    """[(tempo, caixas)] só do texto que acompanha a fala; rótulos e outros textos ficam de fora."""
     def said(t, txt):
         slack = 4.0 if len(txt) >= 7 else 1.0   # texto longo é inconfundível: aceita legenda fora de sincronia
         ws = [_norm(w.text) for w in spoken if w.t0 - slack <= t <= w.t1 + slack]
@@ -194,6 +284,16 @@ def find_old(video: Path, info, spoken: list[W], progress=None) -> list[tuple[fl
         return sum(b.size for b in m.get_matching_blocks() if b.size >= 3) >= 0.7 * len(txt)
 
     hit = [(t, [b for b in bs if said(t, b[4])]) for t, bs in raw]
+    # a legenda tem um tamanho só no vídeo: texto bem menor que ela é rótulo, pôster ou letra miúda
+    tall = sorted((b[3] - b[1], (b[2] - b[0]) * (b[3] - b[1])) for _, h in hit for b in h)
+    if tall:
+        half, acc = sum(a for _, a in tall) / 2, 0.0
+        for size, a in tall:
+            acc += a
+            if acc >= half:
+                break
+        big = lambda bs: [b for b in bs if b[3] - b[1] >= 0.5 * size]
+        raw, hit = [(t, big(bs)) for t, bs in raw], [(t, big(bs)) for t, bs in hit]
     out = []
     for i, (t, bs) in enumerate(raw):
         near = [b for _, h in hit[max(0, i - 5):i + 6] for b in h]   # mesma faixa da legenda em ±1 s
@@ -431,8 +531,9 @@ def _analyse(src: Path, proj: dict, pieces, lang: str, cover: bool, info, workdi
         a16 = media.to_wav(src, workdir / "final_16k.wav", sr=16000, channels=1)
         saved["words"] = [[w.text, w.t0, w.t1, w.edit] for w in new_words(proj, pieces, a16, lang)]
     if cover and "old" not in saved:
-        saved["old"] = [[t, [[float(v) for v in b] for b in bs]] for t, bs in
-                        find_old(src, info, old_words(proj, pieces), progress)]
+        whole = media.VideoInfo(**proj["info"])
+        raw = _on_new_clock(screen_text(workdir.parent / proj["video"], whole, progress), proj, pieces, info.duration)
+        saved["old"] = [[t, [[float(v) for v in b] for b in bs]] for t, bs in find_old(raw, old_words(proj, pieces))]
     f.write_text(json.dumps({**saved, "sign": sign}, ensure_ascii=False), encoding="utf-8")
     return [W(*w) for w in saved["words"]], [(t, [tuple(b) for b in bs]) for t, bs in saved["old"]] if cover else []
 
@@ -464,14 +565,19 @@ def apply(src: Path, out: Path, proj: dict, pieces, lang: str, cover: bool, work
          "medium", "-crf", str(crf), "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(out)],
         stdin=subprocess.PIPE, stderr=open(workdir / "legenda.log", "wb"))
     total, ci = max(int(info.duration * info.fps), 1), 0
+
+    def clean(n, fr):
+        """Apaga a legenda antiga: é a parte pesada, e cada quadro é independente."""
+        fr = fr.copy()
+        if old:
+            i = int(n / info.fps / STEP)
+            seen = {tuple(b) for j in (i - 1, i, i + 1) if 0 <= j < len(old) for b in old[j][1]}
+            _erase(fr, _merge(list(seen)))
+        return fr
+
     try:
-        for n, fr in enumerate(_frames(src, info)):
+        for n, fr in enumerate(_ahead(clean, _frames(src, info))):
             t = n / info.fps
-            fr = fr.copy()
-            if old:
-                i = int(t / STEP)
-                seen = {tuple(b) for j in (i - 1, i, i + 1) if 0 <= j < len(old) for b in old[j][1]}
-                _erase(fr, _merge(list(seen)))
             while ci < len(cues) and t >= cues[ci].t1:
                 ci += 1
             if ci < len(cues) and t >= cues[ci].t0:
@@ -491,6 +597,25 @@ def apply(src: Path, out: Path, proj: dict, pieces, lang: str, cover: bool, work
                            + (workdir / "legenda.log").read_text(encoding="utf-8", errors="replace")[-300:])
     write_srt(cues, out.with_suffix(".srt"), lang)
     return {"cues": len(cues), "covered": sum(1 for _, b in old if b) * STEP}
+
+
+def _ahead(fn, items):
+    """fn(n, item) em vários núcleos, devolvendo na ordem."""
+    import cv2
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    n, before, wait = power.workers(8), cv2.getNumThreads(), deque()
+    cv2.setNumThreads(1)                 # o ganho vem de tratar vários quadros juntos
+    try:
+        with ThreadPoolExecutor(n) as pool:
+            for i, x in enumerate(items):
+                wait.append(pool.submit(fn, i, x))
+                if len(wait) > 2 * n:
+                    yield wait.popleft().result()
+            while wait:
+                yield wait.popleft().result()
+    finally:
+        cv2.setNumThreads(before)
 
 
 def _merge(boxes: list) -> list:

@@ -96,6 +96,16 @@ def cut_audio(wav: str | Path, start: float, end: float, out: str | Path) -> Pat
     return Path(out)
 
 
-def read_audio(path: str | Path) -> tuple[np.ndarray, int]:
+_audio: dict = {}
+
+
+def read_audio(path: str | Path, keep: bool = False) -> tuple[np.ndarray, int]:
+    """`keep`: guarda na memória o último pedido assim (o áudio do vídeo é usado em todas as frases). Não altere o que voltar."""
+    if keep:
+        key = (str(path), Path(path).stat().st_mtime_ns)
+        if key not in _audio:
+            _audio.clear()
+            _audio[key] = read_audio(path)
+        return _audio[key]
     data, sr = sf.read(str(path), always_2d=True, dtype="float32")
     return data, sr

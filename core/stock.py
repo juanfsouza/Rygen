@@ -34,12 +34,12 @@ def connect(k: str) -> None:
     KEY.write_text(k, encoding="utf-8")
 
 
-def _ask(query: str, k: str) -> list[dict]:
-    old = _CACHE.get(query)
+def _ask(query: str, k: str, lang: str = "en") -> list[dict]:
+    old = _CACHE.get((lang, query))
     if old and time.time() - old[0] < 86400:
         return old[1]
     try:
-        r = requests.get(URL, params={"key": k, "q": query[:100], "video_type": "film", "safesearch": "true", "per_page": 50}, headers=UA, timeout=30)
+        r = requests.get(URL, params={"key": k, "q": query[:100], "lang": lang, "video_type": "film", "safesearch": "true", "per_page": 50}, headers=UA, timeout=30)
     except requests.RequestException:
         raise StockError("Não consegui falar com o Pixabay. Confira a internet.") from None    # sem mostrar o endereço, que leva a chave
     if r.status_code == 429:
@@ -48,18 +48,18 @@ def _ask(query: str, k: str) -> list[dict]:
         raise StockError("O Pixabay não aceitou a chave. Confira se copiou inteira.")
     if not r.ok:
         raise StockError(f"O Pixabay respondeu com erro {r.status_code}.")
-    _CACHE[query] = (time.time(), r.json().get("hits", []))
-    return _CACHE[query][1]
+    _CACHE[lang, query] = (time.time(), r.json().get("hits", []))
+    return _CACHE[lang, query][1]
 
 
-def search(query: str, ratio: float) -> list[dict]:
+def search(query: str, ratio: float, lang: str = "en") -> list[dict]:
     """Busca com todas as palavras e, se vier pouco, com menos. Vídeos no formato do anúncio vêm primeiro."""
     k = key()
     if not k:
         raise StockError("Conecte a chave grátis do Pixabay antes de buscar.")
     words, out = query.split(), {}
     for n in range(len(words), 0, -1):
-        for v in _ask(" ".join(words[:n]), k):
+        for v in _ask(" ".join(words[:n]), k, lang):
             out.setdefault(v["id"], v)
         if len(out) >= 6:
             break

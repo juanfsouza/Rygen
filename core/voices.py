@@ -7,11 +7,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import numpy as np
 
-from . import media
+from . import media, power
 
 ROOT = Path(__file__).resolve().parent.parent
 VENV = ROOT / ".venv_timbre"
@@ -162,31 +163,127 @@ def _install(progress=None) -> None:
     READY.write_text("ok", encoding="utf-8")
 
 
+class _Worker:
+    """O conversor de timbre fica aberto por alguns minutos: abrir leva mais tempo que converter uma frase."""
+    IDLE = 300
+
+    def __init__(self, progress=None):
+        self.log = Path(tempfile.gettempdir()) / "rygen_timbre.log"
+        self.err = open(self.log, "w", encoding="utf-8", errors="replace")
+        env = {**os.environ, "PYTHONUTF8": "1", "RYGEN_THREADS": str(power.cores())}
+        if _gpu_ready(progress):
+            env["RYGEN_GPU"] = str(VENV / "timbre_gpu.onnx")
+        self.p = subprocess.Popen([str(PY), str(ROOT / "core" / "timbre_worker.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=self.err, text=True, encoding="utf-8", errors="replace", env=env)
+        self.mode, self.timer = power.mode(), None
+        for line in self.p.stdout:
+            if line.startswith("PREPARANDO") and progress:
+                progress(0.4, desc="Preparando o timbre para a sua placa de vídeo… só na 1ª vez")
+            if line.startswith("ONDE "):
+                print("Timbre roda em:", line[5:].strip(), flush=True)
+            if line.startswith("PRONTO"):
+                return
+        self.close()
+        raise TimbreError(self.tail())
+
+    def tail(self) -> str:
+        t = " ".join(self.log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-2:])
+        return t[:400] or "o processo parou (pode ser falta de memória)"
+
+    def alive(self) -> bool:
+        return self.p.poll() is None and self.mode == power.mode()
+
+    def run(self, job: Path, count: int, progress) -> None:
+        self.p.stdin.write(f"{job}\n")
+        self.p.stdin.flush()
+        for line in self.p.stdout:
+            if line.startswith("FEITO ") and progress:
+                k = int(line.split()[1])
+                progress(0.4 + 0.2 * k / count, desc=f"Aplicando o timbre da pessoa: {k} de {count}")
+            elif line.startswith("FIM"):
+                return
+            elif line.startswith("ERRO "):
+                raise TimbreError(line[5:].strip())
+        raise TimbreError(self.tail())
+
+    def close(self) -> None:
+        if self.p.poll() is None:
+            self.p.kill()
+            self.p.wait()
+        self.err.close()
+
+
+_worker: _Worker | None = None
+_worker_lock = threading.Lock()
+
+
+def _gpu_ready(progress=None) -> bool:
+    """Instala uma vez só o que leva o timbre para a placa de vídeo (25 MB, só no Windows). Sem isso, segue no processador."""
+    ok, tried = VENV / "gpu_ok", VENV / "gpu_nao"
+    if sys.platform != "win32" or tried.exists():
+        return False
+    if ok.exists():
+        return True
+    uv = shutil.which("uv") or shutil.which("uv", path=str(Path.home() / ".local" / "bin"))
+    if not uv:
+        return False
+    if progress:
+        progress(0.4, desc="Preparando a placa de vídeo para o timbre… só na 1ª vez")
+    r = subprocess.run([uv, "pip", "install", "--python", str(PY), "onnx", "onnxruntime-directml"], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace")
+    if r.returncode:
+        print("Placa de vídeo no timbre: não instalou:", r.stderr[-300:], flush=True)
+        if "resolution" in r.stderr.lower() or "no solution" in r.stderr.lower():
+            tried.write_text("x", encoding="utf-8")
+        return False
+    ok.write_text("ok", encoding="utf-8")
+    return True
+
+
+def _rest() -> None:
+    """Fecha o conversor parado, para devolver a memória."""
+    global _worker
+    if _worker_lock.acquire(blocking=False):
+        try:
+            if _worker:
+                _worker.close()
+            _worker = None
+        finally:
+            _worker_lock.release()
+
+
 def apply_timbre(wavs: list[Path], ref_wav: Path, progress=None) -> None:
     """Troca o timbre dos áudios (no próprio arquivo) pelo da referência, mantendo a pronúncia."""
+    global _worker
     if not wavs:
         return
     if not (READY.exists() and PY.exists()):
         _install(progress)
-    if progress:
-        progress(0.4, desc="Carregando o timbre… pode ficar 1 a 3 minutos parado aqui, é normal")
-    with tempfile.TemporaryDirectory() as td:
-        job, log = Path(td) / "job.json", Path(td) / "log.txt"
-        job.write_text(json.dumps({"wavs": [str(w) for w in wavs], "ref": str(ref_wav)}), encoding="utf-8")
-        with open(log, "w", encoding="utf-8") as err:
-            p = subprocess.Popen([str(PY), str(ROOT / "core" / "timbre_worker.py"), str(job)], stdout=subprocess.PIPE,
-                                 stderr=err, text=True, encoding="utf-8", errors="replace",
-                                 env={**os.environ, "PYTHONUTF8": "1"})
-            for line in p.stdout:
-                if progress and line.startswith("FEITO "):
-                    k = int(line.split()[1])
-                    progress(0.4 + 0.2 * k / len(wavs), desc=f"Aplicando o timbre da pessoa: {k} de {len(wavs)}")
-            p.wait()
-        missing = [w for w in wavs if not Path(f"{w}.timbre.wav").exists()]
-        if p.returncode or missing:
+    with _worker_lock, tempfile.TemporaryDirectory() as td:
+        if _worker and _worker.timer:
+            _worker.timer.cancel()
+        if _worker and not _worker.alive():
+            _worker.close()
+            _worker = None
+        try:
+            if not _worker:
+                if progress:
+                    progress(0.4, desc="Carregando o timbre… pode ficar 1 a 3 minutos parado aqui, é normal")
+                _worker = _Worker(progress)
+            job = Path(td) / "job.json"
+            job.write_text(json.dumps({"wavs": [str(w) for w in wavs], "ref": str(ref_wav)}), encoding="utf-8")
+            _worker.run(job, len(wavs), progress)
+            if missing := [w for w in wavs if not Path(f"{w}.timbre.wav").exists()]:
+                raise TimbreError(f"faltaram {len(missing)} áudios")
+        except (TimbreError, OSError) as err:
             for w in wavs:
                 Path(f"{w}.timbre.wav").unlink(missing_ok=True)
-            tail = " ".join(log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-2:])
-            raise TimbreError(tail[:400] or "o processo parou (pode ser falta de memória)")
+            if _worker:
+                _worker.close()
+                _worker = None
+            raise err if isinstance(err, TimbreError) else TimbreError(str(err)) from err
         for w in wavs:
             Path(f"{w}.timbre.wav").replace(w)
+        _worker.timer = threading.Timer(_Worker.IDLE, _rest)
+        _worker.timer.daemon = True
+        _worker.timer.start()

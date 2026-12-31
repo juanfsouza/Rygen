@@ -103,6 +103,27 @@ Quando há legenda antiga na imagem, todo estilo ganha uma caixa atrás para esc
 - As cenas usam FLUX.2 klein 4B e Wan 2.2 (Apache 2.0) em páginas públicas do Hugging Face, com a cota grátis da conta. Só a descrição da cena vai para lá, não o seu vídeo. Se a cota acabar, as prontas ficam guardadas.
 - Se o vídeo tem música de fundo, ela para nas falas trocadas.
 
+## Trocar pessoa (tirar alguém do vídeo)
+
+1. Na aba **🙈 Trocar pessoa**, envie o vídeo e clique em **1) Achar as pessoas**. Ele mostra uma foto de cada pessoa que aparece.
+2. Marque **quem tem que sair**. As cenas dela ficam com 🔴; confira e ajuste a coluna **troca**.
+3. Escolha o que entra no lugar: cenas prontas do Pixabay, suas fotos ou vídeos, ou só desfocar o rosto.
+4. **3) Gerar vídeo sem a pessoa**. O som continua o original.
+
+- **⭐ Lista:** guarde alguém com um nome e ele já vem marcado nos próximos vídeos. Fica em `projetos/_pessoas`, só neste PC, e dá para apagar.
+- O Rygen não sabe quem é famoso e não envia rostos para o Google. Quem marca é você.
+- Desenho, esqueleto ou estátua podem aparecer na lista de pessoas: é só não marcar.
+- Vai traduzir também? Troque a pessoa primeiro, no vídeo original, e traduza o resultado. A cena nova cobre também a legenda que estava embaixo.
+- A troca é da cena inteira. Não é troca de rosto.
+- O reconhecimento roda neste PC (YuNet e SFace, do OpenCV). Rosto muito de lado ou coberto pode passar: confira as cenas.
+- Quem entra no lugar não pode ser apresentado como cliente nem como resultado do produto.
+
+## Desempenho
+
+- No alto da tela, em **⚡ Desempenho**, escolha **Rápido** ou **Leve** (usa metade dos núcleos). A qualidade é a mesma. Nos dois, os outros programas passam na frente.
+- O timbre da pessoa usa a placa de vídeo (DirectML). Na 1ª vez ele prepara isso sozinho. Se a placa não der o mesmo resultado, ou for mais lenta, ele volta ao processador. O `rygen.log` mostra "Timbre roda em: …".
+- O que já foi lido de um vídeo (fala e legendas antigas) fica em `projetos/_cache`. Traduzir o mesmo vídeo para outro idioma pula essas etapas.
+
 ## Uso
 
 Com o Voicebox aberto, clique duas vezes em **`iniciar.bat`**. O app abre no navegador.
