@@ -23,11 +23,9 @@ def _models():
     path = ROOT / "rosto_sface.onnx"
     if not path.exists():
         raise SwapError("Falta o arquivo modelos/rosto_sface.onnx na pasta do Rygen.")
-    try:
-        path.relative_to(ROOT).as_posix().encode("ascii"), str(ROOT).encode("ascii")
-    except UnicodeEncodeError:          # o OpenCV não abre caminho com acento no Windows
-        raise SwapError("A pasta do Rygen tem acento no caminho. Mova para uma pasta sem acento.") from None
-    return (cv2.FaceDetectorYN.create(str(ROOT / "rosto_yunet.onnx"), "", (320, 320), 0.7), cv2.FaceRecognizerSF.create(str(path), ""))
+    read = lambda name: np.fromfile(str(ROOT / name), np.uint8)       # pelo conteúdo: pelo caminho, falha em pasta com acento
+    none = np.empty(0, np.uint8)
+    return (cv2.FaceDetectorYN.create("onnx", read("rosto_yunet.onnx"), none, (320, 320), 0.7), cv2.FaceRecognizerSF.create("onnx", read(path.name), none))
 
 
 def _faces(det, img) -> list:

@@ -22,6 +22,8 @@ import time
 import webbrowser
 from pathlib import Path
 
+from core import paths  # noqa: F401  (antes de tudo: resolve pastas com acento)
+
 import gradio as gr
 import numpy as np
 
@@ -620,7 +622,7 @@ def step_translate_text(video_file, target_label, voice_kind, whisper_size, caps
         try:
             texts = [e["old_text"] for e in proj["edits"]] if same else translate([e["old_text"] for e in proj["edits"]], target, progress)
         except RuntimeError as err2:
-            raise gr.Error(str(err2))
+            raise gr.Error(f"As duas IAs de tradução falharam. IA principal: {err}. Tradutor reserva: {err2}", duration=None)
         for e, t in zip(proj["edits"], texts):
             for k in ("first_text", "why", "doubt", "meaning"):
                 e.pop(k, None)

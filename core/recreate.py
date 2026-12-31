@@ -239,7 +239,8 @@ def _shots(video: Path, duration: float) -> list[tuple[float, float, bytes, floa
             groups[-1].append(f)
         else:
             groups.append([f])
-    det = cv2.FaceDetectorYN.create(str(Path(__file__).resolve().parent.parent / "modelos" / "rosto_yunet.onnx"), "", (320, 320), 0.6)
+    det = cv2.FaceDetectorYN.create("onnx", np.fromfile(str(Path(__file__).resolve().parent.parent / "modelos" / "rosto_yunet.onnx"), np.uint8),
+                                    np.empty(0, np.uint8), (320, 320), 0.6)
     out = []
     for k, g in enumerate(groups):
         fr = g[len(g) // 2][1]

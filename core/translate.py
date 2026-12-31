@@ -117,7 +117,7 @@ def _translate_here(texts: list[str], target: str, progress=None) -> list[str]:
         pass
     if path is None or not all((Path(path) / f).exists() for f in files):
         path = snapshot_download(MODEL_REPO, allow_patterns=files)
-    sp = spm.SentencePieceProcessor(model_file=str(Path(path) / "sentencepiece.model"))
+    sp = spm.SentencePieceProcessor(model_proto=(Path(path) / "sentencepiece.model").read_bytes())    # pelo nome, falha em pasta com acento
     tr = ctranslate2.Translator(path, device="cpu", compute_type="int8", intra_threads=os.cpu_count() or 4)
     out = []
     try:
@@ -180,7 +180,7 @@ def _voicebox_exe() -> Path | None:
 
 def temp_has_accent() -> bool:
     """O módulo de pronúncia do Voicebox não lê pastas com acento, como C:\\Users\\zedão."""
-    return not tempfile.gettempdir().isascii()
+    return not (tempfile.gettempdir().isascii() and str(Path.home()).isascii())
 
 
 def _voicebox_env() -> dict:

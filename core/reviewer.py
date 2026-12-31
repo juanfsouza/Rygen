@@ -51,8 +51,11 @@ def _server_exe(progress) -> str:
     progress(0.1, desc="Baixando o programa da IA revisora (só na 1ª vez)")
     BIN.mkdir(exist_ok=True)
     tmp = BIN / "llama.zip"
-    with urllib.request.urlopen(ZIP_URL, timeout=60) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f)
+    try:
+        with urllib.request.urlopen(ZIP_URL, timeout=60) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
+    except OSError as err:
+        raise ReviewerError(f"o download do programa dela falhou ({err}). Confira a internet ou o antivírus") from err
     if hashlib.sha256(tmp.read_bytes()).hexdigest() != ZIP_SHA:
         tmp.unlink()
         raise ReviewerError("o programa da IA veio corrompido; tente de novo")
@@ -69,7 +72,29 @@ def _model(progress, which=None, size="5 GB") -> str:
         return hf_hub_download(*which, local_files_only=True)
     except Exception:
         progress(0.1, desc=f"Baixando a IA ({size}, só na 1ª vez, pode demorar bastante)")
+    try:
         return hf_hub_download(*which)
+    except Exception as err:
+        print("Download da IA:", repr(err)[:500], flush=True)
+        full = "No space" in str(err) or getattr(err, "errno", 0) == 28 or getattr(err, "winerror", 0) == 112
+        raise ReviewerError("o disco está cheio: ela precisa de uns 6 GB livres" if full else
+                            f"o download dela falhou ({type(err).__name__}). Confira a internet e tente de novo: continua de onde parou") from err
+
+
+def _explain(code: int | None) -> str:
+    """O motivo de a IA não ter aberto, em palavras."""
+    if code is not None and code & 0xFFFFFFFF in (0xC0000135, 0xC000007B, 0xC0000139):
+        return ("falta o Microsoft Visual C++ neste PC. Baixe em https://aka.ms/vs/17/release/vc_redist.x64.exe, instale, reinicie o PC e tente "
+                "de novo")
+    if code is not None and code & 0xFFFFFFFF == 0xC000001D:
+        return "o processador deste PC não tem um recurso que a IA usa"
+    try:
+        lines = (ROOT / "ia_revisora.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    bad = [l for l in lines if re.search(r"error|failed|unable|not found|out of memory", l, re.I)]
+    tail = " | ".join(x.split(":", 1)[-1].strip()[:160] for x in (bad or lines)[-2:])
+    return f"ela não abriu (código {code}). {tail}".strip()
 
 
 class _AI:
@@ -80,7 +105,7 @@ class _AI:
         self.exe, self.model = _server_exe(progress), _model(progress)
         self.extra = ["--mmproj", _model(progress, EYES, "1 GB"), "--image-min-tokens", "280", "--image-max-tokens", "280"] if eyes else []
         self.log = open(ROOT / "ia_revisora.log", "w", encoding="utf-8", errors="replace")
-        self.p, self.mode, self.progress = None, 0, progress
+        self.p, self.mode, self.progress, self.reason = None, 0, progress, ""
         try:
             self._open()
         except BaseException:
@@ -101,11 +126,12 @@ class _AI:
             if self._ready():
                 return
             self._next("não abriu")
-        raise ReviewerError("a IA revisora não abriu (pode faltar memória; ela usa uns 6 GB)")
+        raise ReviewerError(self.reason or "ela não abriu (pode faltar memória; usa uns 6 GB)")
 
     def _next(self, why):
         code = self.p.poll()
         self.close(log=False)
+        self.reason = _explain(code)
         print(f"IA revisora {why} no modo {self.mode + 1} (código {code}).", flush=True)
         self.mode += 1
 
