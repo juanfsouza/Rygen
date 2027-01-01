@@ -109,3 +109,8 @@ def read_audio(path: str | Path, keep: bool = False) -> tuple[np.ndarray, int]:
         return _audio[key]
     data, sr = sf.read(str(path), always_2d=True, dtype="float32")
     return data, sr
+
+
+def save_wav(path: str | Path, x: np.ndarray, sr: int) -> Path:
+    sf.write(str(path), np.clip(x, -1, 1), sr, subtype="PCM_16")
+    return Path(path)

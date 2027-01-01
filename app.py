@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import math
@@ -17,6 +18,7 @@ import re
 import subprocess
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -27,14 +29,14 @@ from core import paths  # noqa: F401  (antes de tudo: resolve pastas com acento)
 import gradio as gr
 import numpy as np
 
-from core import assemble, captions, media, power, recreate, stock, styles, swap, ugc
+from core import assemble, captions, glitch, media, music, power, recreate, separate, speakers, stock, styles, swap, ugc
 from core.edits import Edit, find_edits, pick_reference
 from core.transcribe import Word, detect_language, dicts_to_words, transcribe, unload_models, words_to_dicts
 from core.translate import (LANG_NAMES, LANGS, ai_prompt, ensure_voicebox, make_edits, parse_ai, reopen_voicebox,
                             review_flags, split_sentences, temp_has_accent, translate)
 from core.reviewer import ReviewerError, translate_and_review
 from core.voicebox import DEFAULT_URL, ENGINES, Voicebox, VoiceboxError
-from core.voices import CATALOG, TimbreError, apply_timbre, catalog, native_voice, other_gender, sample, voice_name
+from core.voices import CATALOG, HZ, TimbreError, apply_timbre, catalog, median_pitch, native_voice, other_gender, sample, voice_name
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -110,7 +112,7 @@ def fmt_t(t: float) -> str:
 
 _BUSY = threading.Lock()
 BUSY_MSG = ("Já tem um vídeo sendo feito. Espere terminar: clicar de novo só deixaria tudo mais lento. "
-            "O andamento também aparece na janela preta do Rygen.")
+            "Para deixar outro vídeo esperando a vez, use **📋 Fila** na aba Traduzir vídeo.")
 
 
 def _echo(progress):
@@ -223,11 +225,48 @@ def step_find_edits(pdir, edited_text, pause):
             proj["reference"]["t0"], proj["reference"]["t1"], proj["reference"]["text"], str(ref_wav))
 
 
-def _cut_reference(pdir, proj) -> Path:
-    r = proj["reference"]
-    out = Path(pdir) / "referencia_voz.wav"
-    media.cut_audio(Path(pdir) / "audio_original.wav", r["t0"], r["t1"], out)
-    return out
+def _cut_reference(pdir, proj, who: int = 1) -> Path:
+    r = _slot(proj, who)["reference"]
+    out = Path(pdir) / ("referencia_voz.wav" if who == 1 else f"referencia_voz_{who}.wav")
+    stems = _stems_ready(pdir, proj)
+    x, sr = media.read_audio(stems[0] if stems else Path(pdir) / "audio_original.wav", keep=True)     # sem a música, a voz fica mais fiel
+    gap = np.zeros((int(0.15 * sr), x.shape[1]), np.float32)
+    parts = [y for a, b in r.get("parts") or [[r["t0"], r["t1"]]] for y in (x[int(a * sr):int(b * sr)], gap)]
+    return assemble.save_wav(out, np.concatenate(parts[:-1]), sr)
+
+
+def _stem_folder(pdir, proj) -> Path:
+    if not proj.get("som"):
+        proj["som"] = f"{captions.file_key(Path(pdir) / proj['video'])}_som"
+    return captions.CACHE / proj["som"]
+
+
+def _stems_ready(pdir, proj):
+    """(voz, fundo) já separados, ou None."""
+    if not _is_dub(proj):
+        return None
+    d = _stem_folder(pdir, proj)
+    return (d / "voz.flac", d / "fundo.flac") if (d / "voz.flac").exists() and (d / "fundo.flac").exists() else None
+
+
+def _is_dub(proj) -> bool:
+    return bool(proj.get("target_lang")) and not proj.get("recreate")
+
+
+def _slot(proj, who: int) -> dict:
+    """Onde fica a voz de cada pessoa do vídeo. A pessoa 1 usa as escolhas principais da tela."""
+    return proj if who == 1 else (proj.get("cast") or {}).get(str(who)) or proj
+
+
+def _view(proj, who: int) -> dict:
+    """O projeto visto pela pessoa que fala: mesma coisa, com a voz e a referência dela."""
+    s = _slot(proj, who)
+    return proj if s is proj else {"native_voice": None, "timbre": False, **{**proj, "voice_ref": None, "profile_id": None, "profile_key": None}, **s, "who": who}
+
+
+def _who(proj, e) -> int:
+    w = e.get("who", 1)
+    return w if w == 1 or str(w) in (proj.get("cast") or {}) else 1
 
 
 def step_update_reference(pdir, t0, t1):
@@ -270,8 +309,9 @@ def _apply_table(pdir, table) -> dict:
 
 def _ref_wav(pdir, proj) -> Path:
     """Áudio que serve de modelo de voz: o enviado pela pessoa ou o trecho do próprio vídeo."""
-    ref = proj.get("voice_ref")
-    return Path(pdir) / ("voz_enviada.wav" if ref else "referencia_voz.wav")
+    if proj.get("who", 1) != 1:
+        return Path(pdir) / f"referencia_voz_{proj['who']}.wav"
+    return Path(pdir) / ("voz_enviada.wav" if proj.get("voice_ref") else "referencia_voz.wav")
 
 
 def _vb_args(engine_label):
@@ -293,9 +333,10 @@ def _speak(pdir, proj, e, vb, profile_id, engine_label, seed) -> Path:
 def _finish_edit(pdir, proj, e, tts, room, seed, gain_db):
     if proj.get("target_lang"):
         _fit_to_slot(tts, e)
-    orig, sr = media.read_audio(Path(pdir) / "audio_original.wav", keep=True)
+    stems = _stems_ready(pdir, proj)            # com a voz separada, o ambiente vem do fundo do vídeo e o volume é medido só na voz
+    orig, sr = media.read_audio(stems[0] if stems else Path(pdir) / "audio_original.wav", keep=True)
     seg = assemble.build_new_segment(tts, orig, sr, e["t_start"], e["t_end"], e["lead"], e["tail"],
-                                     add_room_tone=room, gain_db_extra=float(gain_db))
+                                     add_room_tone=room and not stems, gain_db_extra=float(gain_db))
     seg_path = Path(pdir) / "trechos" / f"edit_{e['id']:02d}.wav"
     assemble.save_wav(seg_path, seg, sr)
     e.update(tts=str(tts), seg=str(seg_path), new_duration=round(len(seg) / sr, 3), seed=seed)
@@ -325,7 +366,8 @@ def _ensure_profile(pdir, proj, vb, engine_label) -> str:
     engine, _ = _vb_args(engine_label)
     ref = proj.get("voice_ref")
     key = f"{ref['sign'] if ref else proj['reference']['t0']}-{'' if ref else proj['reference']['t1']}-{engine}"
-    name = f"Rygen · {Path(pdir).name}"[:100]
+    who = proj.get("who", 1)
+    name = f"Rygen · {Path(pdir).name}"[:88] + (f" · pessoa {who}" if who != 1 else "")
     if proj.get("profile_key") == key and proj.get("profile_id"):
         found = vb.find_profile(name)       # pode ter sido apagado no Voicebox
         if found and found["id"] == proj["profile_id"]:
@@ -333,7 +375,8 @@ def _ensure_profile(pdir, proj, vb, engine_label) -> str:
     prof = vb.create_profile(name, _ref_wav(pdir, proj), (ref or proj["reference"])["text"], engine=engine,
                              language=ref["lang"] if ref else proj.get("lang", "pt"))
     proj["profile_id"], proj["profile_key"] = prof["id"], key
-    save(pdir, proj)
+    if who == 1:                 # nas outras pessoas `proj` é só uma visão: quem chamou guarda
+        save(pdir, proj)
     return prof["id"]
 
 
@@ -517,7 +560,11 @@ def step_assemble(pdir, table, quick, progress=gr.Progress()):
                                                      info.fps, tmp / f"seg_{e['id']:02d}.mp4")
     pieces = assemble.plan_pieces(edits, info.duration)
     progress(0.5, desc="Montando áudio…")
-    audio = assemble.assemble_audio(orig, sr, pieces, new_audio)
+    stems = _stems_ready(pdir, proj)
+    audio = assemble.assemble_audio(np.zeros_like(orig) if stems else orig, sr, pieces, new_audio)     # entre as falas não sobra nada do áudio antigo
+    if _is_dub(proj):
+        assemble.save_wav(tmp / "so_voz.wav", audio, sr)
+        audio = _mix_sound(pdir, proj, audio, sr, tmp)
     wav = assemble.save_wav(tmp / "audio_final.wav", audio, sr)
     progress(0.6, desc="Montando vídeo (pode levar alguns minutos)…")
     suffix = "previa" if quick else "final"
@@ -545,7 +592,10 @@ V_NATIVE = "Sotaque nativo, com outra voz (mais rápido)"
 V_CLONE = "Clonar a voz (mais parecida, mas pode ter sotaque)"
 CAPS = {"Cobrir as antigas e pôr as novas (recomendado)": "cobrir", "Só pôr as novas": "novas", "Sem legendas": None}
 KINDS = {"Feminina": "f", "Masculina": "m"}
-REVIEW_HEADERS = ["#", "original", "tradução (edite aqui)", "quer dizer, em português", "o que mudou / avisos"]
+K_AUTO = "Descobrir sozinho"
+PEOPLE = {"Descobrir sozinho": None, "Só 1": 1, "2 pessoas": 2, "3 pessoas": 3, "4 pessoas": 4}
+SOUND_KEEP, SOUND_OFF = "Manter a música e o ambiente do vídeo (sem a voz antiga)", "Tirar tudo: só as vozes novas"
+REVIEW_HEADERS = ["#", "quem fala", "original", "tradução (edite aqui)", "quer dizer, em português", "o que mudou / avisos"]
 
 
 def _change(e) -> str:
@@ -563,7 +613,7 @@ def _change(e) -> str:
 
 
 def _review_rows(edits):
-    return [[e["id"], e["old_text"], e["new_text"], e.get("meaning", ""), _change(e)] for e in edits]
+    return [[e["id"], e.get("who", 1), e["old_text"], e["new_text"], e.get("meaning", ""), _change(e)] for e in edits]
 
 
 def _report(edits) -> str:
@@ -589,8 +639,52 @@ def _save_report(pdir, edits) -> None:
     (Path(pdir) / "relatorio_traducao.txt").write_text("\n".join(lines), encoding="utf-8")
 
 
+def _separate(pdir, proj, progress):
+    """Separa a voz do resto do som. Se não der, avisa e segue do jeito antigo."""
+    if ready := _stems_ready(pdir, proj):
+        return ready
+    progress(0.1, desc="Separando a voz da música…")
+    try:
+        got = separate.split(Path(pdir) / "audio_original.wav", _stem_folder(pdir, proj), progress)
+        proj.pop("sound_note", None)
+        return got
+    except Exception as err:             # sem internet na 1ª vez, sem memória…
+        print("Separar a voz falhou:", repr(err), flush=True)
+        proj["sound_note"] = (f"Não consegui separar a voz da música ({str(err)[:150]}). Podem sobrar restos do som original entre as falas.")
+        return None
+
+
+def _person(pdir, proj, words, who, k) -> dict:
+    """Trecho limpo, tom e tipo de voz da pessoa k."""
+    runs = []
+    for w, n in zip(words, who):
+        if n != k:
+            runs.append([])
+        elif runs and runs[-1]:
+            runs[-1].append(w)
+        else:
+            runs.append([w])
+    runs = sorted((r for r in runs if r), key=lambda r: r[0].start - r[-1].end)      # do trecho mais longo para o mais curto
+    t0, t1, text = pick_reference(runs[0], [])
+    ref = {"t0": round(t0, 2), "t1": round(t1, 2), "text": text}
+    if t1 - t0 < 6 and len(runs) > 1:      # fala pouco de cada vez: junta alguns trechos
+        parts, texts = [], []
+        for r in runs:
+            if sum(b - a for a, b in parts) >= 10:
+                break
+            parts.append([round(max(r[0].start - 0.03, 0), 2), round(r[-1].end + 0.05, 2)])
+            texts.append(" ".join(w.text for w in r))
+        ref.update(parts=parts, text=" ".join(texts))
+    got = {"reference": ref, "secs": round(sum(w.end - w.start for w, n in zip(words, who) if n == k), 1)}
+    slot = proj if k == 1 else proj.setdefault("cast", {}).setdefault(str(k), {})
+    slot.update(got)
+    hz = median_pitch(_cut_reference(pdir, proj, k))
+    slot.update(hz=round(hz), kind="m" if 0 < hz < 160 else "f")
+    return slot
+
+
 @one_at_a_time
-def step_translate_text(video_file, target_label, voice_kind, whisper_size, caps=None, progress=gr.Progress()):
+def step_translate_text(video_file, target_label, voice_kind, whisper_size, caps=None, people=None, progress=gr.Progress()):
     """1ª parte: transcreve e traduz, para a pessoa revisar antes da voz."""
     if not video_file:
         raise gr.Error("Escolha o vídeo.")
@@ -602,18 +696,34 @@ def step_translate_text(video_file, target_label, voice_kind, whisper_size, caps
     same = proj["lang"] == target
     if proj["lang"] not in LANG_NAMES:
         raise gr.Error(f"O idioma do vídeo ({proj['lang']}) não é suportado.")
-    words = dicts_to_words(proj["words"])
-    spans = split_sentences(words)
+    proj["target_lang"] = target
+    words, stems = dicts_to_words(proj["words"]), _separate(pdir, proj, progress)
+    who = [1] * len(words)
+    if stems:
+        words = speakers.drop_ghosts(words, stems[0]) or words      # palavras que a transcrição inventa em cima da música
+        proj["words"] = words_to_dicts(words)
+        proj["original_text"] = original = " ".join(w.text for w in words)
+        try:
+            who = speakers.find(words, stems[0], Path(pdir) / "voz_16k.wav", PEOPLE.get(people), progress)
+        except Exception as err:
+            print("Reconhecer as vozes falhou:", repr(err), flush=True)
+            proj["sound_note"] = f"Não consegui ver quantas pessoas falam ({str(err)[:150]}), então usei uma voz só."
+            who = [1] * len(words)
+    for k in sorted(set(who)):
+        _person(pdir, proj, words, who, k)
+    spans = split_sentences(words, who=who)
     if CAPS.get(caps) == "cobrir":       # lê as legendas antigas por trás, enquanto a IA traduz e a voz é feita
         captions.start_scan(Path(pdir) / proj["video"], media.VideoInfo(**proj["info"]))
     olds = [" ".join(w.text for w in words[a:b]) for a, b in spans]
     proj["edits"] = make_edits(words, spans, olds, proj["info"]["duration"])
+    for e in proj["edits"]:
+        e["who"] = who[e["w_start"]]
     if not proj["edits"]:
         raise gr.Error("Não encontrei frases para traduzir nesse vídeo.")
     note = ""
     try:
         translate_and_review(proj["edits"], proj["lang"], target, progress,
-                             {"Feminina": "woman", "Masculina": "man"}.get(voice_kind, ""))
+                             {"f": "woman", "m": "man"}.get(_kind(proj, voice_kind), ""), _cast_text(proj, voice_kind))
     except (ReviewerError, OSError) as err:   # sem a IA revisora, usa o tradutor simples
         note = f"\n\n⚠️ A IA revisora não funcionou ({err}). Usei o tradutor simples, que erra mais: revise com atenção."
         unload_models()
@@ -627,11 +737,7 @@ def step_translate_text(video_file, target_label, voice_kind, whisper_size, caps
             for k in ("first_text", "why", "doubt", "meaning"):
                 e.pop(k, None)
             e["new_text"] = t
-    ref = pick_reference(words, [])
-    proj["reference"] = {"t0": round(ref[0], 2), "t1": round(ref[1], 2), "text": ref[2]}
-    proj["target_lang"] = target
     save(pdir, proj)
-    _cut_reference(pdir, proj)
     _save_report(pdir, proj["edits"])
     rows = _review_rows(proj["edits"])
     if same:
@@ -640,8 +746,29 @@ def step_translate_text(video_file, target_label, voice_kind, whisper_size, caps
                 "Usei o tradutor simples, que erra mais: revise com atenção.", "O texto ficou como foi ouvido: revise com atenção.")
     msg = (f"✅ {len(rows)} frase(s) {'corrigidas' if same else 'traduzidas'}" + ("" if note and not same else " e revisadas pela IA") + ". Veja na tabela o que cada uma quer "
            "dizer. Se quiser mudar algo, edite a coluna da tradução. Depois clique em **2) Ouvir os áudios** ou direto em **3) Gerar vídeo**."
-           + note + _report(proj["edits"]))
+           + _people_text(proj) + (f"\n\n⚠️ {proj['sound_note']}" if proj.get("sound_note") else "") + note + _report(proj["edits"]))
     return pdir, original, rows, ai_prompt(proj["edits"], LANG_NAMES[proj["lang"]], target_label), "", msg
+
+
+def _kind(proj, voice_kind) -> str | None:
+    """"f" ou "m" da pessoa 1: o que foi escolhido na tela ou, se for para descobrir, pelo tom da voz."""
+    return proj.get("kind") or "f" if voice_kind == K_AUTO else KINDS.get(voice_kind)
+
+
+def _cast_text(proj, voice_kind) -> str:
+    """Conta para a IA quem fala cada frase, para acertar masculino e feminino."""
+    if not proj.get("cast"):
+        return ""
+    out = []
+    for k in [1, *map(int, proj["cast"])]:
+        sex = {"f": "woman", "m": "man"}[(_kind(proj, voice_kind) if k == 1 else _slot(proj, k)["kind"]) or "f"]
+        out.append(f"person {k} ({sex}): lines " + ", ".join(str(e["id"]) for e in proj["edits"] if e["who"] == k))
+    return " More than one person speaks. " + "; ".join(out) + ". Use the matching grammatical gender for each speaker."
+
+
+def _people_text(proj) -> str:
+    n = 1 + len(proj.get("cast") or {})
+    return f"\n\n👥 **{n} pessoas falam neste vídeo**, e cada uma ganha a sua voz. Confira em **👥 Vozes de cada pessoa**." if n > 1 else ""
 
 
 def clear_result():
@@ -656,7 +783,7 @@ def step_check_choices(video_file, target_label, voice_mode, voice_kind, allowed
         raise gr.Error("Escolha o vídeo.")
     if target_label not in LANGS:
         raise gr.Error("Escolha o idioma em “Traduzir para”.")
-    if voice_mode != V_CLONE and voice_kind not in KINDS:
+    if voice_mode != V_CLONE and voice_kind not in (*KINDS, K_AUTO):
         raise gr.Error("Escolha se a voz é feminina ou masculina.")
     if not allowed:
         raise gr.Error("Marque que a voz e a imagem são suas ou que a pessoa autorizou.")
@@ -718,12 +845,23 @@ def _take_review(pdir, review, voice_mode, voice_kind, allowed) -> dict:
     proj = need(pdir)
     if not proj.get("target_lang"):
         raise gr.Error("Primeiro clique em 1) Traduzir texto.")
-    if voice_mode != V_CLONE and voice_kind not in KINDS:
+    if voice_mode != V_CLONE and voice_kind not in (*KINDS, K_AUTO):
         raise gr.Error("Escolha se a voz é feminina ou masculina.")
     if not allowed:
         raise gr.Error("Marque que as vozes e a imagem são suas ou que as pessoas autorizaram.")
     rows = review.values.tolist() if hasattr(review, "values") else (review or [])
-    new = {int(r[0]): str(r[2] or "").strip() for r in rows if r and r[0] not in (None, "")}
+    new = {int(r[0]): str(r[3] or "").strip() for r in rows if r and r[0] not in (None, "")}
+    for r in rows:                       # a pessoa pode corrigir quem fala direto na tabela
+        e = next((e for e in proj["edits"] if r and r[0] not in (None, "") and e["id"] == int(r[0])), None)
+        try:
+            w = int(float(r[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if e and w != e.get("who", 1):
+            if w != 1 and str(w) not in (proj.get("cast") or {}):
+                raise gr.Error(f"Na frase {e['id']}, a coluna “quem fala” tem {w}, mas esse vídeo não tem a pessoa {w}. Para separar em mais "
+                               "pessoas, escolha a quantidade em “Quantas pessoas falam” e traduza o texto de novo.")
+            e["who"] = w
     for e in proj["edits"]:
         mine = new.get(e["id"], e["new_text"])
         if mine != e["new_text"]:   # a pessoa editou: os comentários antigos não valem mais
@@ -735,10 +873,12 @@ def _take_review(pdir, review, voice_mode, voice_kind, allowed) -> dict:
 
 
 def _voice_key(proj, e) -> dict:
+    who = _who(proj, e)
+    proj = _view(proj, who)
     ref = proj.get("voice_ref")
     uses_ref = proj["timbre"] or not proj["native_voice"]
     return {"text": e["new_text"], "native": proj["native_voice"], "timbre": proj["timbre"],
-            "ref": ref["sign"] if ref and uses_ref else None}
+            "ref": ref["sign"] if ref and uses_ref else None, **({"who": who} if who != 1 else {})}
 
 
 def _fresh(proj, e) -> bool:
@@ -768,6 +908,8 @@ def _used_voice(proj) -> str:
 
 
 def _voice_label(proj) -> str:
+    if proj.get("cast") and "who" not in proj:
+        return " · ".join(f"pessoa {k}: {_voice_label(_view({**proj, 'who': 1} if k == 1 else proj, k))}" for k in [1, *map(int, proj["cast"])])
     who = "voz enviada" if proj.get("voice_ref") else "voz da pessoa"
     if not proj["native_voice"]:
         return f"{who} clonada"
@@ -779,24 +921,29 @@ def _speak_edits(pdir, proj, todo, url, engine_label, progress) -> list[str]:
     notes = []
     if not todo:
         return notes
-    wanted = dict(proj)
+    wanted = copy.deepcopy(proj)
     try:
         vb = ensure_voicebox(url, progress=progress)
         progress(0.05, desc="Preparando a voz…")
 
         def speak_all(vb):
-            pid = _ensure_profile(pdir, proj, vb, engine_label)
-            out = []
+            out, pids = [], {}
             for k, e in enumerate(todo, 1):
+                who = _who(proj, e)
+                v = _view(proj, who)
+                if who not in pids:
+                    pids[who] = _ensure_profile(pdir, v, vb, engine_label)
+                    _slot(proj, who).update({x: v[x] for x in ("profile_id", "profile_key") if v.get(x)})
+                pid = pids[who]
                 progress(0.05 + 0.35 * k / len(todo), desc=f"Gerando voz: frase {k} de {len(todo)}")
                 seed = random.randint(0, 2**31 - 1)
-                out.append((e, _speak(pdir, proj, e, vb, pid, engine_label, seed), seed))
+                out.append((e, _speak(pdir, v, e, vb, pid, engine_label, seed), seed))
             return out
 
         try:
             made = speak_all(vb)
         except VoiceboxError as err:
-            if not (proj["native_voice"] and "espeak" in str(err).lower()):
+            if not (any(_view(proj, _who(proj, e))["native_voice"] for e in todo) and "espeak" in str(err).lower()):
                 raise
             print("Pronúncia nativa falhou:", err, flush=True)
             made = None
@@ -807,7 +954,8 @@ def _speak_edits(pdir, proj, todo, url, engine_label, progress) -> list[str]:
                 except VoiceboxError as err2:
                     print("Reabrir não resolveu:", err2, flush=True)
             if made is None:        # último recurso: entrega com a voz clonada
-                proj["native_voice"], proj["timbre"] = None, False
+                for s in (proj, *(proj.get("cast") or {}).values()):
+                    s["native_voice"], s["timbre"] = None, False
                 notes.append("A pronúncia nativa do Voicebox não funcionou neste PC, então a voz foi clonada e pode ter "
                              "sotaque. Para corrigir, feche o Voicebox por completo, abra só o Rygen e gere de novo: "
                              "ele abre o Voicebox do jeito certo.")
@@ -815,19 +963,41 @@ def _speak_edits(pdir, proj, todo, url, engine_label, progress) -> list[str]:
                 made = speak_all(vb)
     except VoiceboxError as err:
         raise gr.Error(str(err))
-    if proj["timbre"]:
-        try:
-            apply_timbre([t for _, t, _ in made], _ref_wav(pdir, proj), progress)
-        except TimbreError as err:
-            proj["timbre"] = False
+    try:
+        for who in sorted({_who(proj, e) for e in todo}):
+            v = _view(proj, who)
+            if v["timbre"]:
+                apply_timbre([t for e, t, _ in made if _who(proj, e) == who], _ref_wav(pdir, v), progress)
+    except TimbreError as err:
+            for s in (proj, *(proj.get("cast") or {}).values()):
+                s["timbre"] = False
             notes.append(f"Não consegui aplicar o timbre, então ficou a voz nativa pura. Motivo: {err}")
     for e, tts, seed in made:
         _finish_edit(pdir, proj, e, tts, True, seed, 0)
         # anota a voz pedida: se ela falhou e entrou outra no lugar, o "Gerar vídeo" não refaz o que já foi ouvido
         e["made"], e["locked"] = _voice_key(wanted, e), False
         e["plan_b"] = _voice_key(wanted, e) != _voice_key(proj, e)
-        _add_version(pdir, proj, e, _voice_label(proj))
+        _add_version(pdir, proj, e, _voice_label({"who": 1, **_view(proj, _who(proj, e))}))
     return notes
+
+
+def _cast_voices(proj, target, voice_mode) -> None:
+    """Escolhe uma voz diferente para cada uma das outras pessoas do vídeo."""
+    used = {proj["native_voice"]}
+    for c in (proj.get("cast") or {}).values():
+        c["native_voice"], c["timbre"] = None, False
+        if voice_mode == V_CLONE:
+            continue
+        both = [*catalog(target, "f"), *catalog(target, "m")]
+        if c.get("pick") in both:
+            v, borrowed = c["pick"], False
+        else:
+            mine = catalog(target, c["kind"])
+            free = [v for v in mine if v not in used] or mine
+            v = min(free[:6], key=lambda v: abs(HZ.get(v, 170) - (c.get("hz") or 170))) if free else other_gender(target, c["kind"])
+            borrowed = not free and v is not None
+        c["native_voice"], c["timbre"] = v, v is not None and (voice_mode == V_TIMBRE or borrowed)
+        used.add(v)
 
 
 def _make_audios(pdir, review, voice_mode, voice_kind, voice_pick, voice_file, allowed, url, engine_label,
@@ -838,7 +1008,8 @@ def _make_audios(pdir, review, voice_mode, voice_kind, voice_pick, voice_file, a
     target, notes = proj["target_lang"], []
     voice = None
     if voice_mode != V_CLONE:
-        kind = KINDS[voice_kind]
+        kind = _kind(proj, voice_kind)
+        voice_kind = {v: k for k, v in KINDS.items()}[kind]
         voice = voice_pick if voice_pick in catalog(target, kind) else native_voice(target, _ref_wav(pdir, proj), kind)
         borrowed = other_gender(target, kind) if voice is None else None
         if borrowed:
@@ -849,7 +1020,10 @@ def _make_audios(pdir, review, voice_mode, voice_kind, voice_pick, voice_file, a
             notes.append(f"Não há voz nativa {voice_kind.lower()} em {LANG_NAMES[target]}, então a voz foi clonada e pode ter "
                          "sotaque.")
     proj["native_voice"], proj["timbre"] = voice, bool(voice) and voice_mode == V_TIMBRE
+    _cast_voices(proj, target, voice_mode)
     plan = {k: v for k, v in _voice_key(proj, {"new_text": ""}).items() if k != "text"}
+    if proj.get("cast"):
+        plan["cast"] = {k: [c["native_voice"], c["timbre"]] for k, c in proj["cast"].items()}
     if proj.get("voice_plan") not in (None, plan):      # trocou a voz do vídeo: vale para todas, menos as gravações da pessoa
         for e in proj["edits"]:
             if "native" in (e.get("made") or {}):
@@ -908,6 +1082,9 @@ def _edit_by_id(proj, eid):
 def _sources(proj):
     """Vozes para fazer outra versão de uma frase."""
     v = proj.get("native_voice")
+    if v and proj.get("cast"):
+        t = proj["target_lang"]
+        return [*[(f"{voice_name(x, t)} · {n}", x) for g, n in (("f", "feminina"), ("m", "masculina")) for x in catalog(t, g)], ("Clonar a voz de quem fala", "clone")]
     kind = "m" if (v or "")[1:2] == "m" else "f"
     who = "voz enviada" if proj.get("voice_ref") else "voz da pessoa"
     return [(voice_name(x, proj["target_lang"]), x) for x in ((catalog(proj["target_lang"], kind) or [v]) if v else [])] + [(f"Clonar a {who}", "clone")]
@@ -968,17 +1145,18 @@ def step_new_version(pdir, eid, source, url, engine_label, progress=gr.Progress(
     """Outra versão de uma frase só, com a voz escolhida."""
     proj = need(pdir)
     e = _edit_by_id(proj, eid)
-    plan = proj.get("native_voice"), proj.get("timbre", False)
+    slot = _slot(proj, _who(proj, e))
+    plan = slot.get("native_voice"), slot.get("timbre", False)
     try:
         if source == "clone":
-            proj["native_voice"], proj["timbre"] = None, False
+            slot["native_voice"], slot["timbre"] = None, False
         else:
-            proj["native_voice"] = source       # o timbre segue a opção usada no vídeo
+            slot["native_voice"] = source       # o timbre segue a opção usada no vídeo
         notes = _speak_edits(pdir, proj, [e], url, engine_label, progress)
         e["locked"] = True
         (proj.get("clips") or {}).pop(str(eid), None)
     finally:
-        proj["native_voice"], proj["timbre"] = plan
+        slot["native_voice"], slot["timbre"] = plan
         save(pdir, proj)
     for n in notes:
         gr.Warning(n)
@@ -1005,6 +1183,9 @@ def step_own_audio(pdir, eid, audio_file, progress=gr.Progress()):
 def voice_options(target, voice_mode, voice_kind):
     """Lista de vozes para o idioma e o tipo escolhidos."""
     lang, kind = LANGS.get(target), KINDS.get(voice_kind)
+    if voice_kind == K_AUTO and lang and voice_mode != V_CLONE:
+        return (gr.update(choices=[("Automática (tom mais próximo do original)", AUTO_VOICE)], value=AUTO_VOICE, interactive=False,
+                          info="Para escolher uma voz da lista, marque feminina ou masculina"), gr.update(value=None, visible=False))
     if voice_mode == V_CLONE:
         return gr.update(choices=[("A própria voz clonada", AUTO_VOICE)], value=AUTO_VOICE, interactive=False,
                          info="No modo clonar, vale a voz do vídeo ou a do áudio enviado"), gr.update(value=None, visible=False)
@@ -1029,8 +1210,12 @@ def play_sample(v, lang_label):
 
 @one_at_a_time
 def step_make_video(pdir, review, voice_mode, voice_kind, voice_pick, voice_file, caps, cap_style, allowed, url, engine_label,
-                    progress=gr.Progress()):
+                    backing=None, track=None, volume=30, progress=gr.Progress()):
     """Última parte: usa os áudios prontos (gera os que faltam) e monta o vídeo."""
+    first = need(pdir)
+    _separate(pdir, first, progress)
+    first["sound"] = {"keep": backing != SOUND_OFF, "music": track or None, "volume": volume}
+    save(pdir, first)
     proj, notes = _make_audios(pdir, review, voice_mode, voice_kind, voice_pick, voice_file, allowed, url, engine_label, progress)
     todo = [e for e in proj["edits"] if e["mode"] != "cortar"]
     proj["captions"], proj["caption_style"] = CAPS[caps], cap_style
@@ -1040,12 +1225,13 @@ def step_make_video(pdir, review, voice_mode, voice_kind, voice_pick, voice_file
     table_rows = edits_to_rows(proj["edits"])
     out, _, _ = step_assemble(pdir, table_rows, False, progress)
     msg = f"✅ Pronto: {len(todo)} frase(s) em {LANG_NAMES[proj['target_lang']]}, com {_used_voice(proj)}. Salvo em:\n`{out}`"
-    msg += load(pdir).get("caption_note", "")
+    now = load(pdir)
+    msg += now.get("caption_note", "") + (f"\n\n⚠️ {now['sound_note']}" if now.get("sound_note") else "")
     msg += "".join(f"\n\n⚠️ {n}" for n in notes)
     _save_report(pdir, proj["edits"])
     msg += _report(proj["edits"])
     msg += ("\n\nPara mudar a fala de uma frase, use **Ouvir e escolher os áudios** ou edite a tabela, e clique em "
-            "**3) Gerar vídeo** de novo. Para sincronizar a boca, siga a aba **4**.")
+            "**3) Gerar vídeo** de novo.")
     r, ph, src = proj["reference"], _phrases(proj), _sources(proj)
     return (out, out, msg, proj["edited_text"], table_rows, r["t0"], r["t1"], r["text"],
             str(Path(pdir) / "referencia_voz.wav"), _choices(proj), _join_audios(pdir, proj),
@@ -1070,6 +1256,40 @@ def _add_captions(pdir, proj, pieces, raw, out, tmp, quick, progress) -> str:
     return note
 
 
+def _mix_sound(pdir, proj, voice, sr, tmp):
+    """Junta as vozes novas com o fundo do vídeo e a música escolhida."""
+    st, stems = proj.get("sound") or {}, _stems_ready(pdir, proj)
+    secs = len(voice) / sr
+    back = music.stretch(stems[1], secs, tmp / "fundo.wav", sr) if stems and st.get("keep", True) else None
+    track = music.path(st.get("music"))
+    bed = music.bed(track, secs, sr, voice.shape[1], tmp / "musica.wav") if track else None
+    return music.mix(voice, sr, back, bed, float(st.get("volume") or 0))
+
+
+@one_at_a_time
+def step_sound_only(pdir, backing, track, volume, progress=gr.Progress()):
+    """Troca só o som de fundo do vídeo pronto: não refaz voz, imagem nem legenda."""
+    proj = need(pdir)
+    out, tmp = Path(pdir) / f"{Path(pdir).name}_final.mp4", Path(pdir) / "montagem"
+    if not _is_dub(proj) or not out.exists():
+        raise gr.Error("Primeiro gere o vídeo traduzido, ou abra um que já esteja pronto.")
+    proj["sound"] = {"keep": backing != SOUND_OFF, "music": track or None, "volume": volume}
+    if not (tmp / "so_voz.wav").exists():
+        raise gr.Error("Esse vídeo foi feito numa versão antiga do Rygen. Clique em 3) Gerar vídeo uma vez; depois disso dá para trocar só o som.")
+    progress(0.3, desc="Misturando o som…")
+    voice, sr = media.read_audio(tmp / "so_voz.wav")
+    wav = assemble.save_wav(tmp / "audio_final.wav", _mix_sound(pdir, proj, voice, sr, tmp), sr)
+    for f in (out, tmp / "sem_legenda.mp4"):
+        if f.exists():
+            progress(0.7, desc="Colocando o som novo no vídeo…")
+            new = f.with_suffix(".som.mp4")
+            media.run(["-i", str(f), "-i", str(wav), "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                       "-movflags", "+faststart", str(new)])
+            new.replace(f)
+    save(pdir, proj)
+    return str(out), str(out), f"✅ Som trocado, sem refazer o resto. Salvo em:\n`{out}`"
+
+
 @one_at_a_time
 def step_captions_only(pdir, caps, cap_style, progress=gr.Progress()):
     """Refaz só as legendas do vídeo atual, sem gerar a voz de novo."""
@@ -1088,6 +1308,263 @@ def step_captions_only(pdir, caps, cap_style, progress=gr.Progress()):
     else:
         out, _, _ = step_assemble(pdir, edits_to_rows(proj["edits"]), False, progress)
     return str(out), str(out), f"✅ Legendas refeitas. Salvo em:\n`{out}`" + load(pdir)["caption_note"]
+
+
+# ---- pessoas, música e fila
+
+CAST_MAX = 4
+
+
+def cast_ui(pdir):
+    """Mostra uma linha por pessoa que fala: como é a voz original e qual voz nova ela ganha."""
+    proj = load(pdir) if pdir and (Path(pdir) / "project.json").exists() else {}
+    cast = proj.get("cast") or {}
+    out = [gr.update(visible=bool(cast))]
+    t = proj.get("target_lang")
+    names = [("Automática (parecida com a original e diferente das outras)", AUTO_VOICE),
+             *[(f"{voice_name(x, t)} · {n}", x) for g, n in (("f", "feminina"), ("m", "masculina")) for x in catalog(t, g)]]
+    for k in range(1, CAST_MAX + 1):
+        c = proj if k == 1 else cast.get(str(k))
+        on = bool(cast) and c is not None
+        f = Path(pdir) / ("referencia_voz.wav" if k == 1 else f"referencia_voz_{k}.wav") if on else None
+        lines = [e["id"] for e in proj.get("edits", []) if e.get("who", 1) == k] if on else []
+        about = f"Pessoa {k} · voz {'masculina' if on and c.get('kind') == 'm' else 'feminina'} · {len(lines)} frase(s)"
+        out += [gr.update(visible=on), gr.update(value=str(f) if f and f.exists() else None, label=about)]
+        if k > 1:
+            v = (c or {}).get("pick")
+            out.append(gr.update(choices=names, value=v if any(v == x for _, x in names) else AUTO_VOICE))
+    return out
+
+
+def cast_pick(pdir, k, v):
+    """Voz escolhida para uma das outras pessoas. Vale na próxima vez que gerar os áudios ou o vídeo."""
+    proj = need(pdir)
+    c = (proj.get("cast") or {}).get(str(k))
+    if c is not None:
+        c["pick"] = v
+        save(pdir, proj)
+
+
+NO_MUSIC = ("Sem música", "")
+
+
+def music_list(value=""):
+    return gr.update(choices=[NO_MUSIC, *music.tracks()], value=value)
+
+
+def music_choose(name):
+    """Toca a música escolhida e evita duas músicas ao mesmo tempo."""
+    f = music.path(name)
+    return gr.update(value=str(f) if f else None, visible=bool(f)), SOUND_OFF if f else SOUND_KEEP
+
+
+def music_upload(file):
+    if not file:
+        raise gr.Error("Envie a música primeiro.")
+    try:
+        name = music.keep(file)
+    except music.MusicError as err:
+        raise gr.Error(str(err))
+    return music_list(name), None
+
+
+def music_search(query):
+    try:
+        got = music.search(query)
+    except music.MusicError as err:
+        raise gr.Error(str(err))
+    if not got:
+        raise gr.Error("Não achei música livre com essas palavras. Tente uma das opções da lista ou escreva em inglês.")
+    return got, gr.update(choices=[(f"{g['title']} · {g['secs'] // 60}:{g['secs'] % 60:02d}", i) for i, g in enumerate(got)], value=None), None
+
+
+def music_hear(found, i):
+    if i is None or not found:
+        return None
+    try:
+        return str(music.download(found[i], Path(tempfile.gettempdir()) / "rygen_musicas"))
+    except music.MusicError as err:
+        raise gr.Error(str(err))
+
+
+def music_keep(found, i, file):
+    if i is None or not found or not file:
+        raise gr.Error("Escolha uma música da busca primeiro.")
+    try:
+        name = music.keep(file, found[i]["title"])
+    except music.MusicError as err:
+        raise gr.Error(str(err))
+    gr.Info("Música guardada na lista e escolhida para o vídeo.")
+    return music_list(name)
+
+
+FILA = PROJECTS / "_fila"
+FILA_JSON = FILA / "fila.json"
+F_WAIT, F_NOW, F_OK, F_BAD = "⏳ na fila", "▶️ fazendo", "✅ pronto", "❌ deu erro"
+FILA_HEAD = ["#", "vídeo", "idioma", "situação"]
+_fila_lock = threading.RLock()
+_fila: list[dict] | None = None
+_fila_thread: threading.Thread | None = None
+_fila_pause = False
+
+
+def _fila_all() -> list[dict]:
+    global _fila
+    with _fila_lock:
+        if _fila is None:
+            try:
+                _fila = json.loads(FILA_JSON.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                _fila = []
+            for i in _fila:            # o Rygen foi fechado no meio: esse vídeo volta para a fila
+                if i["state"] == F_NOW:
+                    i.update(state=F_WAIT, msg="")
+        return _fila
+
+
+def _fila_save() -> None:
+    with _fila_lock:
+        FILA.mkdir(parents=True, exist_ok=True)
+        tmp = FILA_JSON.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_fila, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(FILA_JSON)
+
+
+def _fila_work() -> None:
+    """Faz um vídeo por vez, na ordem. Um que dá erro não para os outros."""
+    global _fila_thread
+    while True:
+        with _fila_lock:
+            item = next((i for i in _fila_all() if i["state"] == F_WAIT), None)
+            if item is None or _fila_pause:
+                _fila_thread = None
+                return
+        with _BUSY:                   # espera terminar o que estiver sendo feito na tela
+            with _fila_lock:
+                if item not in _fila_all() or _fila_pause:
+                    continue
+                item.update(state=F_NOW, msg="começando…")
+            o = item["opts"]
+
+            def progress(v=0, desc=None, **kw):
+                item["msg"] = desc or item["msg"]
+            try:
+                print(f"Fila: {item['name']} → {item['lang']}", flush=True)
+                show = _echo(progress)
+                pdir, _, rows, *_ = step_translate_text.__wrapped__(item["file"], item["lang"], o["kind"], o["whisper"], o["caps"], o["people"], show)
+                item["pdir"] = pdir
+                got = step_make_video.__wrapped__(pdir, rows, o["voice"], o["kind"], o["pick"], o["vfile"], o["caps"], o["cap_style"], True, o["url"],
+                                                  o["engine"], o["backing"], o["track"], o["volume"], show)
+                proj, n = load(pdir), 1 + len(load(pdir).get("cast") or {})
+                doubt = [e["id"] for e in proj["edits"] if e.get("doubt")]
+                item.update(state=F_OK, out=str(got[0]), msg=f"{n} pessoa(s) falando" + (f" · confira as frases {doubt}" if doubt else "")
+                            + (f" · ⚠️ {proj['sound_note']}" if proj.get("sound_note") else ""))
+                shutil.rmtree(Path(item["file"]).parent, ignore_errors=True)      # o projeto já tem a cópia dele
+            except Exception as err:
+                print("Fila: deu erro:", repr(err), flush=True)
+                item.update(state=F_BAD, msg=str(getattr(err, "message", err))[:300])
+            finally:
+                unload_models()
+            _fila_save()
+
+
+def _fila_go() -> None:
+    global _fila_thread, _fila_pause
+    with _fila_lock:
+        _fila_pause = False
+        if _fila_thread is None and any(i["state"] == F_WAIT for i in _fila_all()):
+            _fila_thread = threading.Thread(target=_fila_work, daemon=True)
+            _fila_thread.start()
+
+
+def fila_view(seen=None):
+    """A lista na tela; só redesenha quando algo mudou."""
+    with _fila_lock:
+        items = [dict(i) for i in _fila_all()]
+    rows = [[n, i["name"], i["lang"], i["state"] + (f": {i['msg']}" if i["msg"] else "")] for n, i in enumerate(items, 1)]
+    if seen is not None and json.dumps(rows) == seen:
+        return gr.skip(), gr.skip(), gr.skip(), gr.skip()
+    wait = sum(i["state"] in (F_WAIT, F_NOW) for i in items)
+    done = sum(i["state"] == F_OK for i in items)
+    if not items:
+        text = "Fila vazia."
+    elif wait and _fila_thread is None:
+        text = f"**Fila parada:** faltam {wait} vídeo(s). Clique em **▶️ Continuar a fila**."
+    else:
+        text = f"**{done} de {len(items)} pronto(s).** " + ("Pode deixar trabalhando: não feche a janela preta." if wait else "Clique numa linha para assistir.")
+    return rows, text, gr.update(choices=[(f"{n}. {i['name']} → {i['lang']}", i["id"]) for n, i in enumerate(items, 1) if i["state"] != F_NOW], value=[]), json.dumps(rows)
+
+
+def fila_add(files, lang, voice, kind, pick, vfile, caps, cap_style, allowed, url, engine_label, whisper, people, backing, track, volume):
+    files = [Path(f) for f in files or []]
+    if not files:
+        raise gr.Error("Escolha os vídeos da fila.")
+    if lang not in LANGS:
+        raise gr.Error("Escolha o idioma em “Traduzir para”, lá em cima.")
+    if voice != V_CLONE and kind not in (*KINDS, K_AUTO):
+        raise gr.Error("Escolha o tipo de voz, lá em cima. Com vídeos diferentes, use “Descobrir sozinho”.")
+    if not allowed:
+        raise gr.Error("Marque que as vozes e a imagem são suas ou que as pessoas autorizaram.")
+    opts = {"voice": voice, "kind": kind, "pick": pick, "vfile": None, "caps": caps, "cap_style": cap_style, "url": url, "engine": engine_label,
+            "whisper": whisper, "people": people, "backing": backing, "track": track, "volume": volume}
+    if vfile and voice != V_NATIVE:
+        FILA.mkdir(parents=True, exist_ok=True)
+        opts["vfile"] = str(shutil.copy2(vfile, FILA / f"voz_{time.time_ns()}{Path(vfile).suffix}"))
+    for f in files:
+        key = f"{time.time_ns()}"
+        d = FILA / key                      # cópia própria: a fila continua mesmo se a página ou o Rygen fechar
+        d.mkdir(parents=True)
+        shutil.copy2(f, d / f.name)
+        with _fila_lock:
+            _fila_all().append({"id": key, "name": f.stem[:50], "file": str(d / f.name), "lang": lang, "state": F_WAIT, "msg": "", "opts": opts})
+    _fila_save()
+    _fila_go()
+    gr.Info(f"{len(files)} vídeo(s) na fila.")
+    return None, *fila_view()
+
+
+def fila_resume():
+    _fila_go()
+    return fila_view()
+
+
+def fila_stop():
+    global _fila_pause
+    _fila_pause = True
+    gr.Info("A fila para quando terminar o vídeo atual.")
+    return fila_view()
+
+
+def fila_remove(ids):
+    """Tira da lista. Os vídeos prontos continuam no Histórico."""
+    with _fila_lock:
+        for i in [i for i in _fila_all() if i["id"] in (ids or []) and i["state"] != F_NOW]:
+            _fila.remove(i)
+            shutil.rmtree(Path(i["file"]).parent, ignore_errors=True)
+        _fila_save()
+    return fila_view()
+
+
+def fila_again():
+    with _fila_lock:
+        for i in _fila_all():
+            if i["state"] == F_BAD:
+                i.update(state=F_WAIT, msg="")
+        _fila_save()
+    _fila_go()
+    return fila_view()
+
+
+def fila_pick(evt: gr.SelectData):
+    try:
+        i = _fila_all()[int(evt.row_value[0]) - 1]
+    except (TypeError, ValueError, IndexError):
+        return gr.skip(), gr.skip()
+    f = i.get("out")
+    if not f or not Path(f).exists():
+        gr.Info("Esse ainda não está pronto.")
+        return gr.skip(), gr.skip()
+    return f, f
 
 
 # ---- estilo das legendas
@@ -1722,7 +2199,7 @@ def _rc_audios(pdir, table, voice_mode, voice_kind, voice_pick, voice_file, allo
     save(pdir, proj)
     notes = []
     if any(e["mode"] != "cortar" and not e.get("keep") for e in proj["edits"]):
-        rows = [[e["id"], e["old_text"], e["new_text"] if e["mode"] != "cortar" else ""] for e in proj["edits"]]
+        rows = [[e["id"], 1, e["old_text"], e["new_text"] if e["mode"] != "cortar" else ""] for e in proj["edits"]]
         proj, notes = _make_audios(pdir, rows, voice_mode, voice_kind, voice_pick, voice_file, allowed, url, engine_label, progress)
     proj["bank"].update({str(e["id"]): e for e in proj["edits"]})
     save(pdir, proj)
@@ -2059,6 +2536,233 @@ def sw_to_translate(f):
     return f
 
 
+# ------------------------------------------------------------------ filtro de falha
+
+GL_FREE = "Escolher a área"
+GL_CLIPS = Path(tempfile.gettempdir()) / "rygen_previas"
+
+
+def _gl_area(area, x, y, w, h):
+    if area != GL_FREE:
+        return glitch.AREAS[area]
+    box = ((x - w / 2) / 100, (y - h / 2) / 100, (x + w / 2) / 100, (y + h / 2) / 100)
+    return tuple(min(max(v, 0.0), 1.0) for v in box)
+
+
+def gl_load(video_file):
+    """Ajusta as barras de tempo ao tamanho do vídeo."""
+    if not video_file:
+        return gr.update(), gr.update(), [], *_gl_list([])
+    d = round(media.probe(video_file).duration, 1)
+    return gr.update(maximum=d, value=0), gr.update(maximum=d, value=min(2.0, d)), [], *_gl_list([])
+
+
+def _gl_part(kind, force, t0, t1, area, x, y, w, h):
+    return {"t0": t0, "t1": t1, "kind": kind, "force": force / 100, "area": _gl_area(area, x, y, w, h), "where": area,
+            "soft": area == GL_FREE}
+
+
+def gl_frame(video_file, t, kind, force, area, x, y, w, h):
+    """Enquanto a barra anda: a imagem daquele instante, já com o filtro."""
+    if not video_file:
+        return gr.update(), gr.update()
+    try:
+        fr = glitch.frame_at(Path(video_file), media.probe(video_file), t)
+    except (glitch.GlitchError, RuntimeError, OSError):
+        return gr.update(), gr.update()
+    part = _gl_part(kind, force, 0, 1e9, area, x, y, w, h)
+    return gr.update(value=glitch.apply(fr, t, [part])[..., ::-1], visible=True, label=f"Imagem em {fmt_t(t)}"), gr.update(visible=False)
+
+
+def gl_clip(video_file, parts, kind, force, t0, t1, area, x, y, w, h):
+    """Quando a barra para: um vídeo curto do trecho, com o filtro."""
+    if not video_file:
+        return gr.update(visible=False), gr.update(value=None, visible=True)
+    t1 = max(t1, t0 + 0.3)
+    now = _gl_part(kind, force, t0, t1, area, x, y, w, h)
+    others = [p for p in parts if (p["t0"], p["t1"]) != (t0, t1)]
+    GL_CLIPS.mkdir(parents=True, exist_ok=True)
+    for old in sorted(GL_CLIPS.glob("*.mp4"), key=lambda f: f.stat().st_mtime)[:-5]:
+        old.unlink(missing_ok=True)
+    try:
+        out = glitch.clip(Path(video_file), media.probe(video_file), [*others, now], t0, t1, GL_CLIPS / f"previa_{time.time_ns()}.mp4")
+    except (glitch.GlitchError, RuntimeError, OSError) as err:
+        raise gr.Error(str(err))
+    cut = " (só os 8 primeiros segundos)" if t1 - t0 > 8 else ""
+    return gr.update(visible=False), gr.update(value=str(out), visible=True, label=f"Prévia de {fmt_t(t0)} a {fmt_t(t1)}{cut}")
+
+
+def _gl_list(parts):
+    """O que aparece na tela depois de mexer nos trechos: lista, opções de tirar e o texto do botão."""
+    if parts:
+        text = f"**{len(parts)} trecho(s) no vídeo:**\n" + "\n".join(
+            f"{k}. **{fmt_t(p['t0'])} a {fmt_t(p['t1'])}** · {p['kind']} · {p['force']:.0%} · {p['where']}" for k, p in enumerate(parts, 1))
+    else:
+        text = "Nenhum trecho adicionado ainda. Ajuste as barras e clique em **➕ Adicionar este trecho**, quantas vezes quiser."
+    ch = [(f"{k} · {fmt_t(p['t0'])} a {fmt_t(p['t1'])}", k) for k, p in enumerate(parts, 1)]
+    return (text, gr.update(choices=ch, value=[], visible=bool(parts)), gr.update(visible=bool(parts)),
+            f"Gerar vídeo com {len(parts)} trecho(s)" if parts else "Gerar vídeo com o trecho das barras")
+
+
+def _gl_check(video_file, t0, t1):
+    if not video_file:
+        raise gr.Error("Envie o vídeo.")
+    if t1 - t0 < 0.1:
+        raise gr.Error("O fim precisa ser depois do começo.")
+
+
+def gl_add(video_file, parts, kind, force, t0, t1, area, x, y, w, h):
+    _gl_check(video_file, t0, t1)
+    if any(p["t0"] < t1 and t0 < p["t1"] and p["where"] == area != GL_FREE for p in parts):
+        raise gr.Error("Já existe um filtro nesse pedaço. Mude o começo e o fim, ou tire o outro antes.")
+    parts = sorted([*parts, _gl_part(kind, force, t0, t1, area, x, y, w, h)], key=lambda p: p["t0"])
+    # as barras já pulam para a frente, prontas para o próximo trecho
+    total, size = round(media.probe(video_file).duration, 1), t1 - t0
+    a = round(min(t1 + max(size, 2), max(total - size, 0)), 1)
+    gr.Info(f"Trecho adicionado. Já são {len(parts)}. As barras foram para o próximo.")
+    return parts, *_gl_list(parts), a, round(min(a + size, total), 1)
+
+
+def gl_spread(video_file, parts, times, kind, force, t0, t1, area, x, y, w, h):
+    """Repete o trecho das barras em pontos espalhados do começo ao fim do vídeo."""
+    _gl_check(video_file, t0, t1)
+    total, size = media.probe(video_file).duration, t1 - t0
+    room = total - size - t0
+    times = min(int(times), max(int(room / (size + 0.5)), 1))
+    new = []
+    for k in range(times):
+        a = round(t0 + room * k / times, 1)
+        if not any(p["t0"] < a + size and a < p["t1"] for p in parts):
+            new.append(_gl_part(kind, force, a, round(a + size, 1), area, x, y, w, h))
+    if not new:
+        raise gr.Error("Não sobrou espaço livre no vídeo para esses trechos.")
+    parts = sorted([*parts, *new], key=lambda p: p["t0"])
+    gr.Info(f"{len(new)} trecho(s) espalhados pelo vídeo.")
+    return parts, *_gl_list(parts)
+
+
+GL_FACE, GL_SCENE = "Só no rosto", "Na cena inteira"
+
+
+@one_at_a_time
+def gl_person(video_file, photos, where, parts, kind, force, progress=gr.Progress()):
+    """Acha a pessoa da foto e põe o filtro em todas as partes em que ela aparece."""
+    if not video_file:
+        raise gr.Error("Envie o vídeo.")
+    photos = [Path(p) for p in photos or [] if p]
+    if not photos:
+        raise gr.Error("Envie a foto da pessoa.")
+    src = Path(video_file)
+    folder = captions.CACHE / f"{captions.file_key(src)}_rostos"
+    folder.mkdir(parents=True, exist_ok=True)
+    info = media.probe(src)
+    try:
+        runs = glitch.follow(src, info, photos, folder, progress)
+    except (swap.SwapError, ugc.UgcError) as err:
+        raise gr.Error(str(err))
+    if not runs:
+        raise gr.Error("Não achei essa pessoa no vídeo. Tente outra foto: de frente, nítida e só com ela.")
+    name = f"pessoa da foto, {'no rosto' if where == GL_FACE else 'cena inteira'}"
+    new = [{"t0": round(a, 3), "t1": round(b, 3), "kind": kind, "force": force / 100, "area": (0, 0, 1, 1), "where": name, "boxes": f,
+            "whole": where == GL_SCENE} for a, b, f in runs]
+    parts = sorted([*[p for p in parts if not (p.get("boxes") == runs[0][2])], *new], key=lambda p: p["t0"])
+    first = max(new, key=lambda p: p["t1"] - p["t0"])
+    GL_CLIPS.mkdir(parents=True, exist_ok=True)
+    out = glitch.clip(src, info, parts, first["t0"], first["t1"], GL_CLIPS / f"previa_{time.time_ns()}.mp4")
+    gr.Info(f"Achei a pessoa em {len(new)} parte(s), {sum(b - a for a, b, _ in runs):.0f} segundos no total. Confira a prévia.")
+    return (parts, *_gl_list(parts), gr.update(visible=False),
+            gr.update(value=str(out), visible=True, label=f"Prévia de {fmt_t(first['t0'])} a {fmt_t(first['t1'])}"))
+
+
+def gl_drop(parts, ks):
+    parts = [p for i, p in enumerate(parts, 1) if i not in (ks or [])]
+    return parts, *_gl_list(parts)
+
+
+@one_at_a_time
+def step_gl_video(video_file, parts, kind, force, t0, t1, area, x, y, w, h, noise, progress=gr.Progress()):
+    if not video_file:
+        raise gr.Error("Envie o vídeo.")
+    if not parts:            # quem não clicou em Adicionar quer o que está na tela
+        _gl_check(video_file, t0, t1)
+        parts = [_gl_part(kind, force, t0, t1, area, x, y, w, h)]
+    src = Path(video_file)
+    pdir = PROJECTS / f"filtro_{re.sub(r'[^A-Za-z0-9_-]+', '_', src.stem)[:40]}_{time.strftime('%Y%m%d-%H%M%S')}"
+    pdir.mkdir(parents=True)
+    info = media.probe(src)
+    parts = [{**p, "t1": min(p["t1"], info.duration) if p["t1"] < info.duration - 0.15 else info.duration + 1} for p in parts]
+    out = pdir / f"{pdir.name}_final.mp4"
+    try:
+        glitch.render(src, info, parts, out, noise, pdir, progress)
+    except (glitch.GlitchError, RuntimeError) as err:
+        raise gr.Error(str(err), duration=None)
+    return str(out), str(out), f"✅ Pronto: {len(parts)} trecho(s) com filtro. O resto do vídeo ficou igual. Salvo em:\n`{out}`"
+
+
+# ------------------------------------------------------------------ histórico
+
+HS_ALL = "Tudo"
+HS_HEADERS = ["#", "quando", "o que foi feito", "vídeo", "tamanho"]
+
+
+def _hs_kind(d: Path, f: Path) -> str:
+    try:
+        p = load(str(d))
+    except (OSError, ValueError):
+        p = {}
+    if re.search(r"_gancho\d+$", f.stem):
+        return "Recriar anúncio (gancho)"
+    if d.name.startswith("ugc_"):
+        return "Criar UGC"
+    if d.name.startswith("filtro_"):
+        return "Filtro de falha"
+    if p.get("swap"):
+        return "Trocar pessoa"
+    if p.get("recreate"):
+        return "Recriar anúncio"
+    if f.name == "video_som_limpo.mp4":
+        return "Som consertado"
+    if p.get("target_lang"):
+        return f"Tradução → {LANG_NAMES.get(p['target_lang'], p['target_lang'])}"
+    return "Correção de fala"
+
+
+def hs_items() -> list[dict]:
+    """Todos os vídeos prontos da pasta de projetos, do mais novo para o mais antigo."""
+    out = []
+    for d in PROJECTS.iterdir():
+        if not d.is_dir() or d.name.startswith("_"):
+            continue
+        for f in d.glob("*.mp4"):
+            if f.stem.startswith(d.name) or f.name == "video_som_limpo.mp4":
+                st = f.stat()
+                if st.st_size:
+                    out.append({"file": str(f), "at": st.st_mtime, "size": st.st_size, "kind": _hs_kind(d, f),
+                                "name": re.sub(r"^(ugc|filtro|pessoa)_(?=.)|_\d{8}-\d{6}$", "", d.name) or d.name})
+    return sorted(out, key=lambda i: -i["at"])
+
+
+def hs_list(kind=HS_ALL, text=""):
+    items = hs_items()
+    kinds = sorted({i["kind"].split(" →")[0].split(" (")[0] for i in items})
+    text = (text or "").strip().lower()
+    show = [i for i in items if (not kind or kind == HS_ALL or i["kind"].startswith(kind)) and (text in i["name"].lower() or text in i["kind"].lower())]
+    rows = [[k, time.strftime("%d/%m/%Y %H:%M", time.localtime(i["at"])), i["kind"], i["name"], f"{i['size'] / 1e6:.0f} MB"] for k, i in enumerate(show, 1)]
+    msg = f"**{len(show)} vídeo(s).** Clique numa linha para assistir e baixar." if show else "Nenhum vídeo encontrado."
+    return rows, [i["file"] for i in show], gr.update(choices=[HS_ALL, *kinds], value=kind if kind in kinds else HS_ALL), msg
+
+
+def hs_pick(files, evt: gr.SelectData):
+    try:
+        k = int(evt.row_value[0])
+        f = files[k - 1]
+    except (TypeError, ValueError, IndexError):
+        return gr.update(), gr.update(), "Clique numa linha da lista."
+    if not Path(f).exists():
+        return None, None, "Esse vídeo não está mais na pasta. Clique em **🔄 Atualizar**."
+    return f, f, f"**#{k}** · salvo em:\n`{f}`"
+
+
 def open_projects_folder():
     try:
         os.startfile(str(PROJECTS))  # type: ignore[attr-defined]
@@ -2085,13 +2789,16 @@ with gr.Blocks(title="Rygen") as demo:
     with gr.Accordion("⚡ Desempenho", open=False):
         pw_mode = gr.Radio([power.FAST, power.LIGHT], value=power.mode(), show_label=False,
                            info="Nos dois modos a qualidade é a mesma e o que você abrir passa na frente. O leve demora mais.")
+        pw_old = gr.Checkbox(label="Mostrar também as abas antigas (1 a 5), para corrigir uma fala passo a passo")
     with gr.Tab("🌍 Traduzir vídeo"):
         with gr.Row():
             with gr.Column():
                 tr_video = gr.File(label="Vídeo", file_types=["video"])
                 tr_lang = gr.Dropdown(list(LANGS), value=None, label="Traduzir para (escolha um idioma diferente do vídeo)")
                 tr_voice = gr.Radio([V_TIMBRE, V_NATIVE, V_CLONE], value=V_TIMBRE, label="Voz")
-                tr_kind = gr.Radio(list(KINDS), value=None, label="A pessoa do vídeo tem voz…")
+                tr_kind = gr.Radio([K_AUTO, *KINDS], value=K_AUTO, label="A pessoa do vídeo tem voz…", info="Com mais de uma pessoa, vale para quem fala mais")
+                tr_people = gr.Dropdown(list(PEOPLE), value=list(PEOPLE)[0], label="Quantas pessoas falam",
+                                        info="Cada pessoa ganha uma voz diferente. Se ele errar a conta, diga quantas são")
                 tr_pick = gr.Dropdown([("Automática (tom mais próximo do original)", AUTO_VOICE)], value=AUTO_VOICE, label="Qual voz",
                                       info="Escolha o idioma e se a voz é feminina ou masculina para ver as opções")
                 tr_sample = gr.Audio(label="Amostra", type="filepath", interactive=False, visible=False, autoplay=True)
@@ -2100,6 +2807,24 @@ with gr.Blocks(title="Rygen") as demo:
                                 "no lugar da original. Vale para as opções **timbre** e **clonar**.")
                     tr_vfile = gr.Audio(label="Áudio com a voz", type="filepath", sources=["upload", "microphone"])
                 tr_caps = gr.Radio(list(CAPS), value=CAPS0, label="Legendas no novo idioma")
+                with gr.Accordion("🎵 Som de fundo e música", open=True):
+                    sd_back = gr.Radio([SOUND_KEEP, SOUND_OFF], value=SOUND_KEEP, label="Som que já existe no vídeo")
+                    with gr.Row():
+                        sd_track = gr.Dropdown([NO_MUSIC, *music.tracks()], value="", label="Pôr uma música", scale=2)
+                        sd_vol = gr.Slider(5, 100, value=30, step=5, label="Volume da música (%)", scale=2)
+                    sd_play = gr.Audio(label="Ouvir a música", type="filepath", interactive=False, visible=False)
+                    with gr.Accordion("Buscar mais músicas grátis ou usar uma minha", open=False):
+                        gr.Markdown("A busca só mostra músicas **CC0**: uso comercial liberado, sem dar crédito. Não precisa de chave.")
+                        with gr.Row():
+                            sd_query = gr.Dropdown(list(music.MOODS), value=None, allow_custom_value=True, label="Tipo de música", info="Ou escreva em inglês (umas 10 buscas por dia)", scale=2)
+                            btn_sd_find = gr.Button("🔎 Buscar", scale=1)
+                        sd_found = gr.State([])
+                        sd_hits = gr.Dropdown([], label="Achadas (clique para ouvir)")
+                        sd_hear = gr.Audio(label="Ouvir", type="filepath", interactive=False)
+                        btn_sd_keep = gr.Button("⭐ Usar esta e guardar na lista")
+                        sd_own = gr.Audio(label="Ou envie uma música sua", type="filepath", sources=["upload"])
+                        btn_sd_own = gr.Button("Usar a minha música")
+                    btn_sound = gr.Button("🎵 Trocar só o som do vídeo pronto")
                 tr_ok = gr.Checkbox(label="As vozes e a imagem são minhas ou as pessoas autorizaram o uso")
                 with gr.Row():
                     btn_text = gr.Button("1) Traduzir texto", variant="primary")
@@ -2110,6 +2835,39 @@ with gr.Blocks(title="Rygen") as demo:
                 tr_status = gr.Markdown()
                 tr_out = gr.Video(label="Vídeo traduzido", interactive=False)
                 tr_file = gr.File(label="Baixar", interactive=False)
+        with gr.Accordion("📋 Fila: vários vídeos de uma vez", open=True):
+            gr.Markdown("Escolha as opções acima, jogue todos os vídeos aqui e clique em **Pôr na fila**. Ele faz um por um, e dá para pôr mais enquanto "
+                        "trabalha. Cada vídeo guarda as opções do momento em que entrou na fila.")
+            with gr.Row():
+                with gr.Column(scale=1):
+                    fq_files = gr.File(label="Vídeos", file_types=["video"], file_count="multiple", height=160)
+                    btn_fq = gr.Button("➕ Pôr na fila", variant="primary")
+                    with gr.Row():
+                        btn_fq_go = gr.Button("▶️ Continuar a fila", size="sm")
+                        btn_fq_stop = gr.Button("⏸️ Parar depois deste", size="sm")
+                    btn_fq_again = gr.Button("🔁 Tentar de novo os que deram erro", size="sm")
+                with gr.Column(scale=2):
+                    fq_text = gr.Markdown("Fila vazia.")
+                    fq_table = gr.Dataframe(headers=FILA_HEAD, datatype=["number", "str", "str", "str"], interactive=False, wrap=True, show_label=False)
+                    with gr.Row():
+                        fq_sel = gr.Dropdown([], multiselect=True, label="Tirar da lista", scale=3)
+                        btn_fq_del = gr.Button("🗑️ Tirar", scale=1)
+            with gr.Row():
+                fq_video = gr.Video(label="Vídeo escolhido na lista", interactive=False, height=360)
+                fq_file = gr.File(label="Baixar", interactive=False)
+            fq_seen, fq_clock = gr.State(None), gr.Timer(3)
+        with gr.Accordion("👥 Vozes de cada pessoa", open=True, visible=False) as cast_box:
+            gr.Markdown("Ouça como cada uma fala no original. A **pessoa 1** usa a voz escolhida lá em cima. Se uma frase ficou com a pessoa errada, "
+                        "mude o número na coluna **quem fala** da tabela. Depois clique em **3) Gerar vídeo**.")
+            cast_rows, cast_picks = [], []
+            for _k in range(1, CAST_MAX + 1):
+                with gr.Row(visible=False) as _row:
+                    _a = gr.Audio(type="filepath", interactive=False, scale=2)
+                    cast_rows += [_row, _a]
+                    if _k > 1:
+                        _d = gr.Dropdown([], label=f"Voz nova da pessoa {_k}", scale=2)
+                        cast_rows.append(_d)
+                        cast_picks.append((_k, _d))
         with gr.Accordion("🎨 Estilo das legendas", open=True):
             with gr.Row():
                 with gr.Column(scale=3):
@@ -2136,8 +2894,8 @@ with gr.Blocks(title="Rygen") as demo:
             with gr.Row():
                 done_list = gr.Dropdown(done_projects(), label="Vídeos prontos", scale=4)
                 btn_done = gr.Button("Abrir", scale=1)
-        tr_review = gr.Dataframe(headers=REVIEW_HEADERS, datatype=["number", "str", "str", "str", "str"], interactive=True,
-                                 wrap=True, label="Tradução revisada pela IA")
+        tr_review = gr.Dataframe(headers=REVIEW_HEADERS, datatype=["number", "number", "str", "str", "str", "str"], interactive=True,
+                                 wrap=True, label="Tradução revisada pela IA", column_widths=["5%", "8%", "25%", "25%", "20%", "17%"])
         with gr.Accordion("🎧 Ouvir e escolher os áudios", open=False) as au_box:
             gr.Markdown("Clique em **2) Ouvir os áudios** para gerar as vozes sem montar o vídeo. O que estiver escolhido aqui é o "
                         "que entra no vídeo.")
@@ -2334,7 +3092,65 @@ with gr.Blocks(title="Rygen") as demo:
         gr.Markdown("Vídeos fornecidos por [Pixabay](https://pixabay.com). A pessoa que entrar no lugar não pode ser apresentada como cliente, nem como o "
                     "“antes e depois” do produto. As fotos ficam só neste PC.")
 
-    with gr.Tab("1 · Transcrever"):
+    with gr.Tab("📺 Filtro de falha"):
+        gr.Markdown("Coloca efeito de falha (TV com defeito, cores separadas, distorção) só na parte do vídeo que você escolher. **Faça por último**, no vídeo "
+                    "já traduzido: antes disso, o filtro atrapalha a leitura das legendas antigas.")
+        gl_parts = gr.State([])
+        with gr.Row():
+            with gr.Column():
+                gl_video = gr.File(label="Vídeo", file_types=["video"])
+                gl_kind = gr.Dropdown(list(glitch.KINDS), value=list(glitch.KINDS)[0], label="Filtro")
+                gl_force = gr.Slider(20, 200, value=100, step=5, label="Força (%)")
+                with gr.Row():
+                    gl_t0 = gr.Slider(0, 60, value=0, step=0.1, label="Começa em (segundos)")
+                    gl_t1 = gr.Slider(0, 60, value=2, step=0.1, label="Termina em (segundos)")
+                gl_area = gr.Dropdown([*glitch.AREAS, GL_FREE], value="Tela inteira", label="Onde na imagem")
+                with gr.Row(visible=False) as gl_box:
+                    gl_x = gr.Slider(0, 100, value=50, step=1, label="Centro: esquerda → direita (%)")
+                    gl_y = gr.Slider(0, 100, value=40, step=1, label="Centro: cima → baixo (%)")
+                    gl_w = gr.Slider(5, 100, value=50, step=1, label="Largura (%)")
+                    gl_h = gr.Slider(5, 100, value=40, step=1, label="Altura (%)")
+                btn_gl_add = gr.Button("➕ Adicionar este trecho", variant="primary")
+                with gr.Row():
+                    gl_times = gr.Slider(2, 15, value=4, step=1, label="Ou repita o mesmo trecho pelo vídeo: quantas vezes?", scale=2)
+                    btn_gl_spread = gr.Button("🔀 Espalhar pelo vídeo", scale=1)
+                with gr.Accordion("🔎 Achar uma pessoa sozinho e aplicar em todas as partes dela", open=True):
+                    gr.Markdown("Envie a foto: o Rygen acha a pessoa no vídeo inteiro, segue o rosto e aplica o filtro escolhido acima. "
+                                "Aqui o rosto fica **escondido de verdade**, com borrão por baixo da falha.")
+                    gl_photos = gr.File(label="Foto da pessoa (2 ou 3 fotos acertam mais)", file_types=["image"], file_count="multiple", height=120)
+                    gl_where = gr.Radio([GL_FACE, GL_SCENE], value=GL_FACE, label="Onde pôr o filtro")
+                    btn_gl_person = gr.Button("Achar a pessoa e aplicar", variant="primary")
+                gl_text = gr.Markdown(_gl_list([])[0])
+                gl_del = gr.CheckboxGroup([], label="Marque para tirar", visible=False)
+                btn_gl_del = gr.Button("🗑️ Tirar os marcados", visible=False)
+                gl_noise = gr.Checkbox(label="Pôr som de estática baixinho nos trechos com filtro")
+                btn_gl_make = gr.Button("Gerar vídeo com o trecho das barras", variant="primary")
+            with gr.Column():
+                gl_shot = gr.Image(label="Imagem", interactive=False, height=460, visible=False)
+                gl_clip_out = gr.Video(label="Prévia do trecho", interactive=False, height=460, autoplay=True, loop=True)
+                gr.Markdown("Arraste as barras para ver a imagem de cada instante. Quando você solta, a prévia toca o trecho com o filtro.")
+                gl_status = gr.Markdown()
+                gl_out = gr.Video(label="Vídeo pronto", interactive=False, height=460)
+                gl_file = gr.File(label="Baixar", interactive=False)
+
+    with gr.Tab("🕘 Histórico") as hs_tab:
+        gr.Markdown("Tudo o que você já gerou, do mais novo para o mais antigo.")
+        hs_files = gr.State([])
+        with gr.Row():
+            with gr.Column(scale=3):
+                with gr.Row():
+                    hs_kind = gr.Dropdown([HS_ALL], value=HS_ALL, label="Mostrar")
+                    hs_text = gr.Textbox(label="Procurar pelo nome")
+                    btn_hs = gr.Button("🔄 Atualizar")
+                hs_table = gr.Dataframe(headers=HS_HEADERS, datatype=["number", "str", "str", "str", "str"], interactive=False, label="Vídeos prontos",
+                                        wrap=True, column_widths=["8%", "20%", "26%", "33%", "13%"], max_height=640)
+            with gr.Column(scale=2):
+                hs_msg = gr.Markdown()
+                hs_video = gr.Video(label="Vídeo", interactive=False, height=460)
+                hs_file = gr.File(label="Baixar", interactive=False)
+                btn_hs_folder = gr.Button("📂 Abrir a pasta dos projetos")
+
+    with gr.Tab("1 · Transcrever", visible=False) as old_tab1:
         with gr.Row():
             with gr.Column():
                 video_in = gr.File(label="Seu vídeo (mp4, mov, mkv…)", file_types=["video"])
@@ -2345,7 +3161,7 @@ with gr.Blocks(title="Rygen") as demo:
                 btn_tr = gr.Button("Transcrever", variant="primary")
             status1 = gr.Markdown()
 
-    with gr.Tab("2 · Corrigir texto"):
+    with gr.Tab("2 · Corrigir texto", visible=False) as old_tab2:
         gr.Markdown("Edite o texto **do jeito que você queria ter falado** — troque, apague ou acrescente palavras. "
                     "Não precisa mexer na pontuação.", elem_classes="passo")
         original_box = gr.Textbox(label="Transcrição original (só leitura)", lines=4, interactive=False)
@@ -2369,7 +3185,7 @@ with gr.Blocks(title="Rygen") as demo:
             ref_text = gr.Textbox(label="O que você fala nesse trecho", interactive=False)
             ref_audio = gr.Audio(label="Ouvir", type="filepath", interactive=False)
 
-    with gr.Tab("3 · Gerar voz"):
+    with gr.Tab("3 · Gerar voz", visible=False) as old_tab3:
         gr.Markdown("Abra o **Voicebox** no seu PC antes. Na 1ª vez ele baixa o modelo escolhido.", elem_classes="passo")
         with gr.Row():
             vb_url = gr.Textbox(value=DEFAULT_URL, label="Endereço do Voicebox")
@@ -2393,7 +3209,7 @@ with gr.Blocks(title="Rygen") as demo:
             custom = gr.Audio(label="…ou use um áudio seu para este trecho", type="filepath", sources=["upload", "microphone"])
             btn_custom = gr.Button("Usar este áudio")
 
-    with gr.Tab("4 · Lip-sync (Colab)"):
+    with gr.Tab("4 · Lip-sync (Colab)", visible=False) as old_tab4:
         with gr.Row():
             with gr.Column():
                 btn_pkg = gr.Button("1) Criar pacote para o Colab", variant="primary")
@@ -2417,7 +3233,7 @@ with gr.Blocks(title="Rygen") as demo:
                 gr.File(value=str(COLAB_NOTEBOOK) if COLAB_NOTEBOOK.exists() else None,
                         label="Notebook do Colab", interactive=False)
 
-    with gr.Tab("5 · Vídeo final"):
+    with gr.Tab("5 · Vídeo final", visible=False) as old_tab5:
         with gr.Row():
             btn_quick = gr.Button("Prévia rápida (sem lip-sync)")
             btn_final = gr.Button("Montar vídeo final", variant="primary")
@@ -2428,11 +3244,11 @@ with gr.Blocks(title="Rygen") as demo:
 
     # ---- ligações
     text_out = [pdir, original_box, tr_review, tr_prompt, tr_pasted, tr_status]
-    video_in_ = [pdir, tr_review, tr_voice, tr_kind, tr_pick, tr_vfile, tr_caps, cap_style, tr_ok, vb_url, engine]
+    video_in_ = [pdir, tr_review, tr_voice, tr_kind, tr_pick, tr_vfile, tr_caps, cap_style, tr_ok, vb_url, engine, sd_back, sd_track, sd_vol]
     video_out = [tr_out, tr_file, tr_status, edited_box, table, ref_t0, ref_t1, ref_text, ref_audio, pick,
                  au_all, au_phrase, au_src]
     shown = [tr_out, tr_file, tr_status]
-    btn_text.click(step_translate_text, [tr_video, tr_lang, tr_kind, whisper_size, tr_caps], text_out)
+    btn_text.click(step_translate_text, [tr_video, tr_lang, tr_kind, whisper_size, tr_caps, tr_people], text_out)
     st_ctrl = [st_font, st_color, st_active, st_size, st_upper, st_words, st_pos]
     pv_in, pv_out = [tr_video, tr_lang, tr_caps, st_preset, *st_ctrl], [st_preview, cap_style]
     quiet = {"show_progress": "hidden", "trigger_mode": "always_last"}
@@ -2460,13 +3276,33 @@ with gr.Blocks(title="Rygen") as demo:
     btn_next.click(lambda d, i: next_phrase(d, i, 1), [pdir, au_phrase], au_phrase, show_progress="hidden")
     btn_ver.click(step_new_version, [pdir, au_phrase, au_src, vb_url, engine], [*phrase_out, au_all])
     btn_own.click(step_own_audio, [pdir, au_phrase, au_own], [*phrase_out, au_all])
+    pdir.change(cast_ui, pdir, [cast_box, *cast_rows], show_progress="hidden")
+    for k, d in cast_picks:
+        d.input(functools.partial(lambda n, p, v: cast_pick(p, n, v), k), [pdir, d], None, show_progress="hidden")
+    sd_track.input(music_choose, sd_track, [sd_play, sd_back], show_progress="hidden")
+    btn_sd_find.click(music_search, sd_query, [sd_found, sd_hits, sd_hear])
+    sd_hits.input(music_hear, [sd_found, sd_hits], sd_hear)
+    for ev in (btn_sd_keep.click(music_keep, [sd_found, sd_hits, sd_hear], sd_track), btn_sd_own.click(music_upload, sd_own, [sd_track, sd_own])):
+        ev.success(music_choose, sd_track, [sd_play, sd_back], show_progress="hidden")
+    btn_sound.click(step_sound_only, [pdir, sd_back, sd_track, sd_vol], shown)
+    demo.load(music_list, None, sd_track, show_progress="hidden")
+    fq_out = [fq_table, fq_text, fq_sel, fq_seen]
+    btn_fq.click(fila_add, [fq_files, tr_lang, tr_voice, tr_kind, tr_pick, tr_vfile, tr_caps, cap_style, tr_ok, vb_url, engine, whisper_size, tr_people,
+                            sd_back, sd_track, sd_vol], [fq_files, *fq_out])
+    btn_fq_go.click(fila_resume, None, fq_out, show_progress="hidden")
+    btn_fq_stop.click(fila_stop, None, fq_out, show_progress="hidden")
+    btn_fq_again.click(fila_again, None, fq_out, show_progress="hidden")
+    btn_fq_del.click(fila_remove, fq_sel, fq_out, show_progress="hidden")
+    fq_table.select(fila_pick, None, [fq_video, fq_file], show_progress="hidden")
+    fq_clock.tick(fila_view, fq_seen, fq_out, show_progress="hidden")
+    demo.load(fila_view, None, fq_out, show_progress="hidden")
     btn_caps.click(step_captions_only, [pdir, tr_caps, cap_style], shown)
     btn_ai.click(step_use_ai, [pdir, tr_pasted], [tr_review, tr_status])
     btn_video.click(step_check_choices, [tr_video, tr_lang, tr_voice, tr_kind, tr_ok, vb_url], None).success(
         clear_result, None, shown).success(step_make_video, video_in_, video_out)
     btn_all.click(step_check_choices, [tr_video, tr_lang, tr_voice, tr_kind, tr_ok, vb_url], None).success(
         clear_result, None, shown).success(
-        step_translate_text, [tr_video, tr_lang, tr_kind, whisper_size, tr_caps], text_out).success(
+        step_translate_text, [tr_video, tr_lang, tr_kind, whisper_size, tr_caps, tr_people], text_out).success(
         step_make_video, video_in_, video_out)
     btn_tr.click(step_transcribe, [video_in, whisper_size, video_lang], [pdir, original_box, edited_box, status1])
     btn_find.click(step_find_edits, [pdir, edited_box, pause],
@@ -2524,6 +3360,30 @@ with gr.Blocks(title="Rygen") as demo:
     btn_sw_tr.click(sw_to_translate, sw_file, tr_video)
     pw_mode.change(power.set_mode, pw_mode, None, show_progress="hidden")
     demo.load(power.mode, None, pw_mode, show_progress="hidden")
+    gl_look = [gl_kind, gl_force, gl_area, gl_x, gl_y, gl_w, gl_h]
+    gl_set = [gl_kind, gl_force, gl_t0, gl_t1, gl_area, gl_x, gl_y, gl_w, gl_h]
+    gl_seen, gl_now = [gl_shot, gl_clip_out], [gl_video, gl_parts, *gl_set]
+    gl_lists = [gl_parts, gl_text, gl_del, btn_gl_del, btn_gl_make]
+    gl_video.change(gl_load, gl_video, [gl_t0, gl_t1, *gl_lists], show_progress="hidden").then(gl_clip, gl_now, gl_seen, show_progress="minimal")
+    gl_area.change(lambda a: gr.update(visible=a == GL_FREE), gl_area, gl_box, show_progress="hidden")
+    for c in (gl_t0, gl_t1):                 # andando: imagem; parou: vídeo
+        c.input(gl_frame, [gl_video, c, *gl_look], gl_seen, show_progress="hidden", trigger_mode="always_last")
+    for c in (gl_t0, gl_t1, gl_force, gl_x, gl_y, gl_w, gl_h):
+        c.release(gl_clip, gl_now, gl_seen, show_progress="minimal", trigger_mode="always_last")
+    for c in (gl_kind, gl_area):
+        c.change(gl_clip, gl_now, gl_seen, show_progress="minimal", trigger_mode="always_last")
+    btn_gl_add.click(gl_add, gl_now, [*gl_lists, gl_t0, gl_t1]).success(gl_clip, gl_now, gl_seen, show_progress="minimal")
+    btn_gl_person.click(gl_person, [gl_video, gl_photos, gl_where, gl_parts, gl_kind, gl_force], [*gl_lists, *gl_seen])
+    btn_gl_del.click(gl_drop, [gl_parts, gl_del], gl_lists)
+    btn_gl_make.click(step_gl_video, [gl_video, gl_parts, *gl_set, gl_noise], [gl_out, gl_file, gl_status])
+    pw_old.change(lambda on: [gr.update(visible=on)] * 5, pw_old, [old_tab1, old_tab2, old_tab3, old_tab4, old_tab5], show_progress="hidden")
+    hs_out = [hs_table, hs_files, hs_kind, hs_msg]
+    hs_tab.select(hs_list, [hs_kind, hs_text], hs_out, show_progress="hidden")
+    btn_hs.click(hs_list, [hs_kind, hs_text], hs_out)
+    hs_kind.input(hs_list, [hs_kind, hs_text], hs_out, show_progress="hidden")
+    hs_text.submit(hs_list, [hs_kind, hs_text], hs_out, show_progress="hidden")
+    hs_table.select(hs_pick, hs_files, [hs_video, hs_file, hs_msg])
+    btn_hs_folder.click(open_projects_folder)
 
 
 if __name__ == "__main__":

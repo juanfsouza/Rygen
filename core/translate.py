@@ -27,15 +27,15 @@ _ABBR = re.compile(r"^(dra?|sra?|srta|mrs?|ms|profa?|st|sta|mme|m|vs|etc|n[ºo])
 _COMMA = re.compile(r"[,;:、，][\"'”’)]*$")
 
 
-def split_sentences(words: list[Word], max_len: float = 12.0, gap: float = 0.8) -> list[tuple[int, int]]:
-    """Índices [a, b) de cada frase. Corta na pontuação, em pausas longas e, se a frase for enorme, na vírgula."""
+def split_sentences(words: list[Word], max_len: float = 12.0, gap: float = 0.8, who: list[int] | None = None) -> list[tuple[int, int]]:
+    """Índices [a, b) de cada frase. Corta na pontuação, em pausas longas e, se a frase for enorme, na vírgula. Troca de pessoa sempre corta."""
     out: list[tuple[int, int]] = []
     a = 0
     for i, w in enumerate(words):
         last = i == len(words) - 1
         pause = 0.0 if last else words[i + 1].start - w.end
         dur = w.end - words[a].start
-        if (last or pause >= gap or (_END.search(w.text) and not _ABBR.match(w.text) and dur >= 1.0)
+        if (last or pause >= gap or (who and who[i + 1] != who[i]) or (_END.search(w.text) and not _ABBR.match(w.text) and dur >= 1.0)
                 or (dur >= max_len * 0.6 and _COMMA.search(w.text)) or dur >= max_len):
             out.append((a, i + 1))
             a = i + 1

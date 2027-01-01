@@ -21,3 +21,9 @@ _to_delete/
 
 desempenho.txt
 *.onnx.tmp
+
+# modelos que o Rygen baixa sozinho e musicas da pessoa
+modelos/separa_voz.onnx
+modelos/reconhece_voz.onnx
+*.baixando
+musicas/minhas/

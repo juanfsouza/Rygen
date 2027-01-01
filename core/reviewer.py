@@ -213,7 +213,7 @@ def _limit(e: dict) -> int:
     return max(int((e["t_end"] - e["t_start"]) * MAX_CPS), 12)
 
 
-def translate_and_review(edits: list[dict], source: str, target: str, progress, speaker: str = "") -> None:
+def translate_and_review(edits: list[dict], source: str, target: str, progress, speaker: str = "", cast: str = "") -> None:
     """Preenche em cada frase: new_text, first_text, why, meaning e doubt."""
     S, T = ENGLISH[source], ENGLISH[target]
     ai = _AI(progress)
@@ -231,13 +231,13 @@ def translate_and_review(edits: list[dict], source: str, target: str, progress, 
             "context. Never invent, add or drop information, never repeat. Keep people's names and titles. A sentence may "
             "continue on the next line. Keep each line about as short as the original so it fits the seconds. Copy every "
             "number written in digits exactly, in digits. Use the same form of address in all lines."
-            + (f" The speaker is a {speaker}; use the matching grammatical gender." if speaker else ""))
+            + (f" The speaker is a {speaker}; use the matching grammatical gender." if speaker and not cast else "") + cast)
         if source == target:    # só refaz a fala: corrige a transcrição, sem traduzir
             translator = (
                 f"You fix automatic transcripts of spoken {T}. The speaker has a foreign accent, so some words were misheard. "
                 f"Rewrite every numbered line in correct, natural {T}, repairing misheard words and grammar using context. "
                 "Keep the same meaning, order and length. Never invent, add or drop information. A sentence may continue on "
-                "the next line. Keep names, titles and numbers." + (f" The speaker is a {speaker}." if speaker else ""))
+                "the next line. Keep names, titles and numbers." + (f" The speaker is a {speaker}." if speaker and not cast else "") + cast)
         reviewer = (
             f"You are a strict bilingual reviewer. Compare each {T} line with the {S} original. Set verdict to 'ok' if the "
             "meaning is the same, or 'wrong' if something was invented, dropped, repeated or changed. Natural rephrasing is "

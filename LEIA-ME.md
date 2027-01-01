@@ -40,7 +40,24 @@ Se essa IA não abrir, o app avisa e usa o tradutor simples (MADLAD-400), que er
 - Na 1ª vez baixa também o conversor de timbre (alguns GB). Precisa de uns 6 GB de memória livre.
 - Se o vídeo já estiver falado no idioma escolhido, ele não traduz: corrige o texto e refaz a fala com pronúncia nativa. Serve para tirar sotaque.
 - O vídeo sai **sem lip-sync**. Para sincronizar a boca, siga depois as abas 4 e 5.
-- Música de fundo some onde há fala nova.
+
+### Mais de uma pessoa falando
+
+- O Rygen compara as vozes e descobre quantas pessoas falam (até 4). Cada uma ganha uma voz diferente. A **pessoa 1** é quem fala mais e usa a voz escolhida na tela.
+- Em **👥 Vozes de cada pessoa** dá para ouvir cada uma e trocar a voz nova. Se uma frase ficou com a pessoa errada, mude o número na coluna **quem fala** e clique em **3) Gerar vídeo**.
+- Vozes muito parecidas podem confundir. Nesse caso, diga a quantidade em **Quantas pessoas falam** e traduza de novo.
+
+### Som de fundo e música
+
+- A voz antiga é separada da música. Entre as falas não sobra resto da voz original, e a música do vídeo continua sem cortes.
+- **Pôr uma música**: 12 músicas já vêm na pasta `musicas`. A busca mostra só músicas CC0, sem precisar de chave: os tipos da lista vêm do acervo FreePD e não têm limite; escrevendo palavras, a busca é no Openverse, que aceita umas 10 por dia. Também dá para enviar a sua. A música abaixa sozinha enquanto alguém fala.
+- **🎵 Trocar só o som do vídeo pronto** muda a música em segundos, sem refazer o resto.
+- CC0 é livre para uso comercial, mas alguém pode registrar por engano uma música livre no YouTube. Se aparecer aviso, conteste ou troque a música.
+
+### Fila: vários vídeos de uma vez
+
+- Escolha as opções, jogue os vídeos em **📋 Fila** e clique em **Pôr na fila**. Dá para pôr mais enquanto ele trabalha. Se um der erro, ele segue para o próximo.
+- A fila é só da tradução. Se fechar o Rygen no meio, abra de novo e clique em **▶️ Continuar a fila**.
 
 ### Escolher a voz e os áudios
 
@@ -118,6 +135,18 @@ Quando há legenda antiga na imagem, todo estilo ganha uma caixa atrás para esc
 - O reconhecimento roda neste PC (YuNet e SFace, do OpenCV). Rosto muito de lado ou coberto pode passar: confira as cenas.
 - Quem entra no lugar não pode ser apresentado como cliente nem como resultado do produto.
 
+## Filtro de falha
+
+Na aba **📺 Filtro de falha**, envie o vídeo já pronto, escolha o filtro, o começo, o fim e a área. Ao arrastar as barras aparece a imagem do instante; ao soltar, a prévia toca o trecho. **➕ Adicionar este trecho** pode ser usado quantas vezes quiser, e **🔀 Espalhar pelo vídeo** repete o trecho do começo ao fim. Depois, clique em **Gerar vídeo**. Faça por último: num vídeo com filtro, o Rygen não consegue ler bem as legendas antigas.
+
+**🔎 Achar uma pessoa sozinho:** envie a foto e ele aplica em todas as partes em que ela aparece, seguindo o rosto. Nesse modo o rosto fica escondido, com borrão por baixo da falha. Confira o vídeo: de perfil ou coberta, a pessoa pode escapar.
+
+É um efeito visual. Não serve para esconder da revisão de anúncios uma imagem que você não pode usar.
+
+## Histórico
+
+A aba **🕘 Histórico** lista todos os vídeos prontos da pasta `projetos`. Clique numa linha para assistir e baixar. Gerar de novo no mesmo projeto substitui o vídeo anterior. As abas antigas (1 a 5) ficam ocultas; para mostrar, use a opção em **⚡ Desempenho**.
+
 ## Desempenho
 
 - No alto da tela, em **⚡ Desempenho**, escolha **Rápido** ou **Leve** (usa metade dos núcleos). A qualidade é a mesma. Nos dois, os outros programas passam na frente.
@@ -161,3 +190,6 @@ Os projetos ficam em `projetos\` (um subpasta por vídeo, com tudo que foi gerad
 ## Licenças
 Rygen usa Voicebox (MIT), MuseTalk (código MIT, modelos liberados inclusive para uso comercial), faster-whisper (MIT) e FFmpeg.
 Use só com a sua própria voz e vídeos seus.
+- Separar voz e música: modelo UVR-MDX-NET Inst HQ 3, do Ultimate Vocal Remover (MIT, https://github.com/Anjok07/ultimatevocalremovergui).
+- Reconhecer quem fala: CAM++, do 3D-Speaker (Apache 2.0).
+- Músicas da pasta `musicas`: FreePD (CC0).
