@@ -2554,6 +2554,8 @@ def gl_load(video_file):
     if not video_file:
         return gr.update(), gr.update(), [], *_gl_list([])
     d = round(media.probe(video_file).duration, 1)
+    if d < 0.2:
+        raise gr.Error("Não consegui ler esse vídeo: ele está vazio, incompleto ou é uma imagem. Baixe de novo ou tente em mp4.")
     return gr.update(maximum=d, value=0), gr.update(maximum=d, value=min(2.0, d)), [], *_gl_list([])
 
 

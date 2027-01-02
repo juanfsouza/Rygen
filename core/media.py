@@ -51,6 +51,11 @@ def probe(path: str | Path) -> VideoInfo:
     err = proc.stderr
     m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", err)
     duration = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0.0
+    if not m and ("Video:" in err or "Audio:" in err):       # gravação de tela e webm do navegador vêm sem a duração escrita: mede lendo
+        out = subprocess.run([FFMPEG, "-hide_banner", "-i", str(path), "-c", "copy", "-f", "null", "-"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace").stderr
+        for h, mi, sec in re.findall(r"time=(\d+):(\d+):([\d.]+)", out)[-1:]:
+            duration = int(h) * 3600 + int(mi) * 60 + float(sec)
     fps = 25.0
     width = height = 0
     vline = next((l for l in err.splitlines() if "Video:" in l), "")

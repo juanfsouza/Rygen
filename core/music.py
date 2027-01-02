@@ -159,7 +159,7 @@ def stretch(back: Path, seconds: float, tmp: Path, sr: int) -> np.ndarray:
     if abs(rate - 1) > 0.003:
         media.run(["-i", str(back), "-af", f"atempo={min(max(rate, 0.5), 2):.6f}", "-ar", str(sr), "-c:a", "pcm_s16le", str(tmp)])
         x, _ = media.read_audio(tmp)
-    n = int(seconds * sr)
+    n = round(seconds * sr)
     return np.pad(x, ((0, max(0, n - len(x))), (0, 0)))[:n]
 
 
@@ -168,7 +168,7 @@ def bed(track: Path, seconds: float, sr: int, channels: int, tmp: Path) -> np.nd
     media.to_wav(track, tmp, sr=sr, channels=channels)
     x, _ = media.read_audio(tmp)
     x = x / max(_gated(x, sr), 1e-5)
-    n, fade = int(seconds * sr), min(int(2 * sr), len(x) // 4)
+    n, fade = round(seconds * sr), min(int(2 * sr), len(x) // 4)
     out, at = np.zeros((n, channels), np.float32), 0
     while at < n:
         y = x.copy()
@@ -187,12 +187,13 @@ def bed(track: Path, seconds: float, sr: int, channels: int, tmp: Path) -> np.nd
 
 def mix(voice: np.ndarray, sr: int, back: np.ndarray | None = None, music: np.ndarray | None = None, volume: float = 30) -> np.ndarray:
     """Voz + fundo do vídeo + música. `volume` (0 a 100): 100 deixa a música tão alta quanto a voz nas pausas."""
+    fit = lambda x: np.pad(x, ((0, max(0, len(voice) - len(x))), (0, 0)))[:len(voice)]      # do tamanho exato da voz
     out = voice.copy()
     if back is not None:
-        out += back
+        out += fit(back)
     if music is not None:
         level = _gated(voice, sr) or 0.1
         gain = 10 ** ((volume - 100) * 0.22 / 20) if volume > 0 else 0       # 30% = 15 dB abaixo da voz, e mais 5 enquanto alguém fala
-        out += music * level * gain * _duck(voice, sr, 5)
+        out += fit(music) * level * gain * _duck(voice, sr, 5)
     top = float(np.abs(out).max())
     return out / top * 0.97 if top > 0.97 else out

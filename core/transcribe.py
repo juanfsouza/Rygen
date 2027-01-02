@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import gc
 import re
+import tempfile
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
-from . import power
+import numpy as np
+
+from . import media, power
 
 _MODEL_CACHE: dict[str, object] = {}
 
@@ -33,6 +37,15 @@ def unload_models() -> None:
     gc.collect()
 
 
+def _audio(wav_path: str) -> np.ndarray:
+    """Som em 16 kHz mono. Lido aqui, e não pelo faster-whisper, que quebra com o PyAV 19 (erro metadata_errors)."""
+    x, sr = media.read_audio(wav_path)
+    if sr != 16000:
+        with tempfile.TemporaryDirectory() as d:
+            x, _ = media.read_audio(media.to_wav(wav_path, Path(d) / "a.wav", sr=16000, channels=1))
+    return x.mean(axis=1).astype(np.float32)
+
+
 # palavras muito comuns que só existem (ou quase) em cada idioma
 _COMMON = {
     "en": set("the and of to is that you it for with this are your my from have was what not they which at".split()),
@@ -45,9 +58,7 @@ _COMMON = {
 
 def detect_language(wav_path: str, size: str = "small") -> str:
     """Idioma falado no vídeo (código de 2 letras), ouvindo até ~2 min."""
-    from faster_whisper.audio import decode_audio
-
-    model, audio = load_model(size), decode_audio(wav_path)
+    model, audio = load_model(size), _audio(wav_path)
     win = 15 * 16000
     starts = list(range(0, max(len(audio) - win // 2, 1), win))
     starts = starts[::max(1, len(starts) // 8)][:8]     # até 8 pedaços espalhados pelo vídeo
@@ -71,7 +82,7 @@ def detect_language(wav_path: str, size: str = "small") -> str:
 def transcribe(wav_path: str, size: str = "small", language: str = "pt", progress=None, beam: int = 5) -> list[Word]:
     model = load_model(size)
     segments, info = model.transcribe(
-        wav_path,
+        _audio(wav_path),
         language=language,
         word_timestamps=True,
         vad_filter=False,  # manter pausas reais: são elas que definem onde cortar
